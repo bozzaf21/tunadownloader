@@ -2,6 +2,7 @@ package com.tunadownloader.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UrlExtractorTest {
@@ -21,5 +22,18 @@ class UrlExtractorTest {
     @Test
     fun returnsNullWhenNoUrl() {
         assertNull(extractUrl("Không có link nào ở đây"))
+    }
+
+    @Test
+    fun convertsCookieHeaderToNetscapeFormat() {
+        val netscape = cookiesToNetscape("sessionid=abc123; csrftoken=xyz")
+        assertTrue(netscape.contains(".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tabc123"))
+        assertTrue(netscape.contains(".instagram.com\tTRUE\t/\tTRUE\t2147483647\tcsrftoken\txyz"))
+    }
+
+    @Test
+    fun extractsOgImageAndUnescapesAmpersand() {
+        val html = """<meta property="og:image" content="https://cdn.example.com/a.jpg?x=1&amp;y=2" />"""
+        assertEquals("https://cdn.example.com/a.jpg?x=1&y=2", extractImageUrlFromHtml(html))
     }
 }
