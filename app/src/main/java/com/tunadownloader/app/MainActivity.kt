@@ -386,6 +386,11 @@ class MainActivity : AppCompatActivity() {
                     btnUpdate.isEnabled = true
                     installApk(apkFile)
                 }
+            } catch (e: java.io.FileNotFoundException) {
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "Không thấy Release (404). Nếu repo GitHub đang để Private, hãy chuyển sang Public để dùng Cập nhật app."
+                    btnUpdate.isEnabled = true
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     tvStatus.text = "Kiểm tra/tải cập nhật lỗi: ${e.message}"
