@@ -80,5 +80,19 @@ class UrlExtractorTest {
         assertTrue(isVideoStreamUrl("https://cdn.example.com/video/1080p.mp4"))
         assertEquals(false, isVideoStreamUrl("https://cdn.example.com/thumb.jpg"))
         assertEquals(false, isVideoStreamUrl("https://doubleclick.net/ads/promo.mp4"))
+        assertEquals(false, isVideoStreamUrl("https://cdn.exoclick.com/banner/video.mp4"))
+        assertEquals(false, isVideoStreamUrl("https://cdn.example.com/preview/clip.mp4"))
+    }
+
+    @Test
+    fun selectsHlsMasterOverRandomMp4() {
+        val picked = selectBestVideoStreamUrl(
+            listOf(
+                "https://cdn.exoclick.com/banner.mp4",
+                "https://cdn.example.com/intro.mp4",
+                "https://stream.example.com/hls/master.m3u8?t=1"
+            )
+        )
+        assertEquals("https://stream.example.com/hls/master.m3u8?t=1", picked)
     }
 }

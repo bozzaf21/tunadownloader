@@ -85,13 +85,33 @@ fun extractAllMediaUrlsFromHtml(html: String): List<String> {
     return urls.toList()
 }
 
-/** Returns true if a network request URL looks like a direct video or HLS manifest (ignoring ads/segments). */
+private val AD_OR_PREVIEW_KEYWORDS = listOf(
+    "doubleclick", "googlesyndication", "/ads/", "/ad/", "adserver", "adnxs",
+    "exoclick", "trafficjunky", "juicyads", "tsyndicate", "realsrv", "popads",
+    "banner", "preroll", "pre-roll", "vast", "promo", "preview", "teaser", "thumb"
+)
+
+/** Returns true if a network request URL looks like a direct video or HLS manifest (ignoring ads/previews). */
 fun isVideoStreamUrl(url: String): Boolean {
     val lower = url.lowercase()
     if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-    if (lower.contains("doubleclick") || lower.contains("googlesyndication") || lower.contains("/ads/")) return false
+    if (AD_OR_PREVIEW_KEYWORDS.any { lower.contains(it) }) return false
     val path = lower.substringBefore('?')
     return path.endsWith(".m3u8") || path.endsWith(".mp4") || lower.contains(".m3u8?") || lower.contains(".mp4?")
+}
+
+/** Picks the most likely main video stream from intercepted URLs (prefers HLS .m3u8 over ad/banner .mp4). */
+fun selectBestVideoStreamUrl(urls: List<String>): String? {
+    val valid = urls.filter { isVideoStreamUrl(it) }.distinct()
+    if (valid.isEmpty()) return null
+    val hls = valid.filter { it.contains(".m3u8", ignoreCase = true) }
+    if (hls.isNotEmpty()) {
+        return hls.firstOrNull {
+            val l = it.lowercase()
+            l.contains("master.m3u8") || l.contains("index.m3u8") || l.contains("playlist.m3u8")
+        } ?: hls.last()
+    }
+    return valid.last()
 }
 
 /** Detects real image/video extension from magic bytes or Content-Type; returns null for HTML/unknown data. */

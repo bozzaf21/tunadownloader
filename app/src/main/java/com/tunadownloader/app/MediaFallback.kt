@@ -302,7 +302,7 @@ class MediaFallback(private val context: Context) {
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
-                val interceptedVideo = java.util.concurrent.atomic.AtomicReference<String?>(null)
+                val interceptedVideos = java.util.concurrent.CopyOnWriteArrayList<String>()
 
                 val cleanupAndResume = { result: List<String> ->
                     if (cont.isActive) {
@@ -368,7 +368,7 @@ class MediaFallback(private val context: Context) {
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
                         if (reqUrl != null && isVideoStreamUrl(reqUrl)) {
-                            interceptedVideo.compareAndSet(null, reqUrl)
+                            interceptedVideos.add(reqUrl)
                         }
                         return super.shouldInterceptRequest(view, request)
                     }
@@ -378,20 +378,23 @@ class MediaFallback(private val context: Context) {
                         settled = true
                         Handler(Looper.getMainLooper()).postDelayed({
                             if (!cont.isActive) return@postDelayed
-                            val sniffed = interceptedVideo.get()
-                            if (sniffed != null) {
-                                cleanupAndResume(listOf(sniffed))
-                                return@postDelayed
-                            }
+                            val sniffed = selectBestVideoStreamUrl(interceptedVideos)
                             webView.evaluateJavascript(jsExtract) { raw ->
-                                val urls = runCatching {
+                                val jsUrls = runCatching {
                                     val jsonStr = org.json.JSONTokener(raw).nextValue()?.toString() ?: "[]"
                                     val arr = org.json.JSONArray(jsonStr)
                                     (0 until arr.length()).mapNotNull { i ->
                                         arr.optString(i).takeIf { it.startsWith("http") }
                                     }
                                 }.getOrDefault(emptyList())
-                                cleanupAndResume(urls)
+
+                                val jsHasVideo = jsUrls.firstOrNull()?.let { isVideoStreamUrl(it) } == true
+                                val finalUrls = when {
+                                    pageUrl.contains("pornhub.", ignoreCase = true) && jsHasVideo -> jsUrls
+                                    sniffed != null -> listOf(sniffed)
+                                    else -> jsUrls
+                                }
+                                cleanupAndResume(finalUrls)
                             }
                         }, 4000L)
                     }
