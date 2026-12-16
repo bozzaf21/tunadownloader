@@ -369,6 +369,7 @@ class MainActivity : AppCompatActivity() {
                             addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.mp4")
                             addOption("-f", "best[ext=mp4]/best")
                             addOption("--referer", url)
+                            addOption("--user-agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36")
                             if (!fallback.cookieHeader.isNullOrBlank()) {
                                 addOption("--add-header", "Cookie:${fallback.cookieHeader}")
                             }

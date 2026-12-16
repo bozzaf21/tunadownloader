@@ -331,8 +331,9 @@ class MediaFallback(private val context: Context) {
                         var fvKey = Object.keys(window).find(function(k) { return k.indexOf('flashvars_') === 0 && window[k] && window[k].mediaDefinitions; });
                         if (fvKey) {
                             var defs = window[fvKey].mediaDefinitions.filter(function(d) { return d.videoUrl; });
-                            var mp4s = defs.filter(function(d) { return d.format === 'mp4'; });
-                            var pick = mp4s.length ? mp4s[mp4s.length - 1] : defs[0];
+                            var directMp4 = defs.filter(function(d) { return d.format === 'mp4' && d.videoUrl.indexOf('get_media') === -1 && d.videoUrl.indexOf('.mp4') !== -1; });
+                            var hls = defs.filter(function(d) { return d.format === 'hls' || d.videoUrl.indexOf('.m3u8') !== -1; });
+                            var pick = directMp4.length ? directMp4[directMp4.length - 1] : (hls.length ? hls[hls.length - 1] : null);
                             if (pick && pick.videoUrl) return JSON.stringify([pick.videoUrl]);
                         }
                         var v = document.querySelector('video source[src], video[src]');
@@ -384,6 +385,12 @@ class MediaFallback(private val context: Context) {
                                 cleanupAndResume(urls)
                             }
                         }, 3000L)
+                    }
+                }
+                if (pageUrl.contains("pornhub.", ignoreCase = true)) {
+                    val host = runCatching { URL(pageUrl).host }.getOrNull()
+                    if (!host.isNullOrBlank()) {
+                        CookieManager.getInstance().setCookie("https://$host", "accessAgeDisclaimerPH=1; path=/")
                     }
                 }
                 webView.loadUrl(pageUrl)
