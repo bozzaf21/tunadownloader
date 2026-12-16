@@ -15,6 +15,7 @@ import android.os.Environment
 import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -182,8 +183,9 @@ class MainActivity : AppCompatActivity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
+        val cookieCheckUrl = "https://${Uri.parse(loginUrl).host}"
         val saveCookiesIfLoggedIn = {
-            val raw = cookieManager.getCookie(loginUrl)
+            val raw = cookieManager.getCookie(cookieCheckUrl)
             if (!raw.isNullOrBlank() && raw.contains(requiredCookie)) {
                 cookieManager.flush()
                 targetFile.writeText(cookiesToNetscape(raw, cookieDomain))
@@ -195,6 +197,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val target = request?.url?.toString() ?: return false
+                if (!target.startsWith("http://") && !target.startsWith("https://")) {
+                    if (saveCookiesIfLoggedIn()) {
+                        dialog.dismiss()
+                    }
+                    return true
+                }
+                return false
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (saveCookiesIfLoggedIn()) {
                     dialog.dismiss()
