@@ -68,6 +68,7 @@ dependencies {
     val ytdlVersion = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$ytdlVersion")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdlVersion")
+    implementation("io.github.junkfood02.youtubedl-android:aria2c:$ytdlVersion")
 
     testImplementation("junit:junit:4.13.2")
 }

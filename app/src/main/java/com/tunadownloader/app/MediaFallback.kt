@@ -9,6 +9,9 @@ import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -51,7 +54,7 @@ class MediaFallback(private val context: Context) {
             if (first != null && isHlsUrl(first)) {
                 return FallbackResult(streamUrl = first, cookieHeader = cookieHeader)
             }
-            val files = directUrls.mapNotNull { downloadFile(it, cookieHeader, downloadDir) }
+            val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir)
             if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
@@ -62,7 +65,7 @@ class MediaFallback(private val context: Context) {
             if (isHlsUrl(first)) {
                 return FallbackResult(streamUrl = first, cookieHeader = wvCookies)
             }
-            val files = webViewUrls.mapNotNull { downloadFile(it, wvCookies, downloadDir) }
+            val files = downloadFilesParallel(webViewUrls, wvCookies, downloadDir)
             if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
@@ -70,7 +73,7 @@ class MediaFallback(private val context: Context) {
             val directUrls = runCatching {
                 extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
             }.getOrDefault(emptyList())
-            val files = directUrls.mapNotNull { downloadFile(it, cookieHeader, downloadDir) }
+            val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir)
             if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
@@ -110,7 +113,7 @@ class MediaFallback(private val context: Context) {
         }
 
         if (apiUrls.isNotEmpty()) {
-            val files = apiUrls.mapNotNull { mediaUrl -> downloadFile(mediaUrl, cookieHeader, downloadDir) }
+            val files = downloadFilesParallel(apiUrls, cookieHeader, downloadDir)
             if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
@@ -405,6 +408,16 @@ class MediaFallback(private val context: Context) {
     ): String {
         val conn = openConnection(targetUrl, cookieHeader, extraHeaders)
         return conn.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    private suspend fun downloadFilesParallel(
+        urls: List<String>,
+        cookieHeader: String?,
+        downloadDir: File
+    ): List<File> = coroutineScope {
+        urls.map { url ->
+            async(Dispatchers.IO) { downloadFile(url, cookieHeader, downloadDir) }
+        }.awaitAll().filterNotNull()
     }
 
     private fun downloadFile(mediaUrl: String, cookieHeader: String?, downloadDir: File): File? {

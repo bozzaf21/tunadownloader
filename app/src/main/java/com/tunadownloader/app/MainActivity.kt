@@ -33,6 +33,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -78,6 +79,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
+                runCatching { Aria2c.getInstance().init(applicationContext) }
                 withContext(Dispatchers.Main) {
                     tvStatus.text = "Đang kiểm tra cập nhật yt-dlp..."
                 }
@@ -323,6 +325,9 @@ class MainActivity : AppCompatActivity() {
                 val request = YoutubeDLRequest(url).apply {
                     addOption("-o", "${downloadDir.absolutePath}/%(title).80s.%(ext)s")
                     addOption("-f", "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc][ext=mp4]/best[ext=mp4]/best")
+                    addOption("-N", "8")
+                    addOption("--downloader", "http,https:libaria2c.so")
+                    addOption("--downloader-args", "aria2c:-x 16 -s 16 -k 1M --file-allocation=none")
                     if (url.contains("instagram.com", ignoreCase = true) && igCookiesFile.exists()) {
                         addOption("--cookies", igCookiesFile.absolutePath)
                     } else if (url.contains("facebook.com", ignoreCase = true) && fbCookiesFile.exists()) {
@@ -368,6 +373,7 @@ class MainActivity : AppCompatActivity() {
                         val hlsReq = YoutubeDLRequest(streamUrl).apply {
                             addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.mp4")
                             addOption("-f", "best[ext=mp4]/best")
+                            addOption("-N", "8")
                             addOption("--referer", url)
                             addOption("--user-agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36")
                             if (!fallback.cookieHeader.isNullOrBlank()) {
