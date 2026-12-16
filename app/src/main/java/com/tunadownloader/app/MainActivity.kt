@@ -2,12 +2,16 @@ package com.tunadownloader.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -15,10 +19,12 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -26,13 +32,18 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var etUrl: EditText
     private lateinit var btnDownload: Button
     private lateinit var btnIgLogin: Button
+    private lateinit var btnCopyLog: Button
+    private lateinit var btnUpdate: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var tvStatus: TextView
     private var isInitialized = false
@@ -49,6 +60,8 @@ class MainActivity : AppCompatActivity() {
         etUrl = findViewById(R.id.etUrl)
         btnDownload = findViewById(R.id.btnDownload)
         btnIgLogin = findViewById(R.id.btnIgLogin)
+        btnCopyLog = findViewById(R.id.btnCopyLog)
+        btnUpdate = findViewById(R.id.btnUpdate)
         progressBar = findViewById(R.id.progressBar)
         tvStatus = findViewById(R.id.tvStatus)
 
@@ -112,6 +125,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 .show()
         }
+
+        btnCopyLog.setOnClickListener { copyDebugLog() }
+        btnUpdate.setOnClickListener { checkAndInstallUpdate() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -277,6 +293,118 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun copyDebugLog() {
+        val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("?")
+        val log = buildString {
+            appendLine("App: v$version | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+            appendLine("URL: ${etUrl.text}")
+            appendLine("Cookies: IG=${igCookiesFile.exists()}, FB=${fbCookiesFile.exists()}")
+            appendLine("Status:")
+            append(tvStatus.text)
+        }
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("TunaDownloader Log", log))
+        Toast.makeText(this, "Đã copy log!", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun checkAndInstallUpdate() {
+        btnUpdate.isEnabled = false
+        tvStatus.text = "Đang kiểm tra bản cập nhật..."
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val currentVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0")
+                val conn = (URL("https://api.github.com/repos/bozzaf21/tunadownloader/releases/latest").openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    connectTimeout = 15_000
+                    readTimeout = 15_000
+                }
+                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val tagName = json.optString("tag_name")
+                if (tagName == "v$currentVer") {
+                    withContext(Dispatchers.Main) {
+                        tvStatus.text = "App đang ở bản mới nhất ($tagName)."
+                        btnUpdate.isEnabled = true
+                    }
+                    return@launch
+                }
+
+                val assets = json.optJSONArray("assets")
+                val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+                var downloadUrl: String? = null
+                var universalUrl: String? = null
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val asset = assets.getJSONObject(i)
+                        val name = asset.optString("name")
+                        val url = asset.optString("browser_download_url")
+                        if (primaryAbi.isNotEmpty() && name.contains(primaryAbi) && name.endsWith(".apk")) {
+                            downloadUrl = url
+                            break
+                        }
+                        if (name.contains("universal") && name.endsWith(".apk")) {
+                            universalUrl = url
+                        }
+                    }
+                }
+                val apkUrl = downloadUrl ?: universalUrl ?: throw IllegalStateException("Không tìm thấy file APK trong Release $tagName")
+
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "Đang tải bản $tagName..."
+                    progressBar.progress = 0
+                }
+                val apkFile = File(cacheDir, "update.apk")
+                val dlConn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 20_000
+                    readTimeout = 60_000
+                }
+                val total = dlConn.contentLengthLong
+                dlConn.inputStream.use { input ->
+                    apkFile.outputStream().use { output ->
+                        val buf = ByteArray(8192)
+                        var copied = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                            copied += n
+                            if (total > 0) {
+                                val pct = ((copied * 100) / total).toInt().coerceIn(0, 100)
+                                runOnUiThread { progressBar.progress = pct }
+                            }
+                        }
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    progressBar.progress = 100
+                    btnUpdate.isEnabled = true
+                    installApk(apkFile)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "Kiểm tra/tải cập nhật lỗi: ${e.message}"
+                    btnUpdate.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun installApk(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            tvStatus.text = "Hãy bật 'Cho phép từ nguồn này' rồi bấm Cập nhật app lại."
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
+        }
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 
     private fun scanDownloadDir(downloadDir: File) {
