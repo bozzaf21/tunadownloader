@@ -68,15 +68,34 @@ class MediaFallback(private val context: Context) {
 
     private fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
 
-    private fun tryInstagramApiOrEmbed(shortcode: String, downloadDir: File): List<File> {
+    private suspend fun tryInstagramApiOrEmbed(shortcode: String, downloadDir: File): List<File> {
         val cookieHeader = CookieManager.getInstance().getCookie("https://www.instagram.com")
         val mediaId = instagramShortcodeToMediaId(shortcode)
+        val igHeaders = buildMap {
+            put("X-IG-App-ID", "936619743392459")
+            put("X-Requested-With", "XMLHttpRequest")
+            put("Referer", "https://www.instagram.com/p/$shortcode/")
+            extractCookieValue(cookieHeader, "csrftoken")?.let { put("X-CSRFToken", it) }
+        }
 
-        val apiUrls = runCatching {
-            val apiUrl = "https://www.instagram.com/api/v1/media/$mediaId/info/"
-            val jsonText = fetchText(apiUrl, cookieHeader, mapOf("X-IG-App-ID" to "936619743392459"))
-            parseInstagramMediaJson(jsonText)
-        }.getOrDefault(emptyList())
+        val endpoints = listOf(
+            "https://www.instagram.com/api/v1/media/$mediaId/info/",
+            "https://www.instagram.com/p/$shortcode/?__a=1&__d=dis"
+        )
+        var apiUrls: List<String> = emptyList()
+        for (endpoint in endpoints) {
+            apiUrls = runCatching {
+                parseInstagramMediaJson(fetchText(endpoint, cookieHeader, igHeaders))
+            }.getOrDefault(emptyList())
+            if (apiUrls.isNotEmpty()) break
+        }
+
+        if (apiUrls.isEmpty()) {
+            val wvJson = extractInstagramJsonViaWebView(shortcode, mediaId)
+            if (wvJson != null) {
+                apiUrls = runCatching { parseInstagramMediaJson(wvJson) }.getOrDefault(emptyList())
+            }
+        }
 
         if (apiUrls.isNotEmpty()) {
             return apiUrls.mapNotNull { mediaUrl -> downloadFile(mediaUrl, cookieHeader, downloadDir) }
@@ -95,18 +114,35 @@ class MediaFallback(private val context: Context) {
 
     private fun parseInstagramMediaJson(jsonText: String): List<String> {
         val root = JSONObject(jsonText)
-        val items = root.optJSONArray("items") ?: return emptyList()
-        if (items.length() == 0) return emptyList()
-        val item = items.getJSONObject(0)
-
         val urls = mutableListOf<String>()
-        val carousel = item.optJSONArray("carousel_media")
-        if (carousel != null && carousel.length() > 0) {
-            for (i in 0 until carousel.length()) {
-                extractBestCandidate(carousel.getJSONObject(i))?.let { urls.add(it) }
+
+        val items = root.optJSONArray("items")
+        if (items != null && items.length() > 0) {
+            val item = items.getJSONObject(0)
+            val carousel = item.optJSONArray("carousel_media")
+            if (carousel != null && carousel.length() > 0) {
+                for (i in 0 until carousel.length()) {
+                    extractBestCandidate(carousel.getJSONObject(i))?.let { urls.add(it) }
+                }
+            } else {
+                extractBestCandidate(item)?.let { urls.add(it) }
+            }
+            if (urls.isNotEmpty()) return urls
+        }
+
+        val scMedia = root.optJSONObject("graphql")?.optJSONObject("shortcode_media") ?: return emptyList()
+        val edges = scMedia.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+        if (edges != null && edges.length() > 0) {
+            for (i in 0 until edges.length()) {
+                val node = edges.getJSONObject(i).optJSONObject("node") ?: continue
+                val mediaUrl = node.optString("video_url").takeIf { node.optBoolean("is_video") && it.isNotBlank() }
+                    ?: node.optString("display_url").takeIf { it.isNotBlank() }
+                if (mediaUrl != null) urls.add(mediaUrl)
             }
         } else {
-            extractBestCandidate(item)?.let { urls.add(it) }
+            val mediaUrl = scMedia.optString("video_url").takeIf { scMedia.optBoolean("is_video") && it.isNotBlank() }
+                ?: scMedia.optString("display_url").takeIf { it.isNotBlank() }
+            if (mediaUrl != null) urls.add(mediaUrl)
         }
         return urls
     }
@@ -114,16 +150,97 @@ class MediaFallback(private val context: Context) {
     private fun extractBestCandidate(mediaObj: JSONObject): String? {
         val videos = mediaObj.optJSONArray("video_versions")
         if (videos != null && videos.length() > 0) {
-            val url = videos.getJSONObject(0).optString("url")
-            if (url.isNotBlank()) return url
+            var bestUrl: String? = null
+            var bestPixels = -1
+            for (i in 0 until videos.length()) {
+                val v = videos.getJSONObject(i)
+                val pixels = v.optInt("width") * v.optInt("height")
+                val url = v.optString("url")
+                if (url.isNotBlank() && pixels >= bestPixels) {
+                    bestPixels = pixels
+                    bestUrl = url
+                }
+            }
+            if (bestUrl != null) return bestUrl
         }
         val candidates = mediaObj.optJSONObject("image_versions2")?.optJSONArray("candidates")
         if (candidates != null && candidates.length() > 0) {
-            val url = candidates.getJSONObject(0).optString("url")
-            if (url.isNotBlank()) return url
+            var bestUrl: String? = null
+            var bestPixels = -1
+            for (i in 0 until candidates.length()) {
+                val c = candidates.getJSONObject(i)
+                val pixels = c.optInt("width") * c.optInt("height")
+                val url = c.optString("url")
+                if (url.isNotBlank() && pixels >= bestPixels) {
+                    bestPixels = pixels
+                    bestUrl = url
+                }
+            }
+            if (bestUrl != null) return bestUrl
         }
         return null
     }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun extractInstagramJsonViaWebView(shortcode: String, mediaId: String): String? =
+        withContext(Dispatchers.Main) {
+            withTimeoutOrNull(14_000L) {
+                suspendCancellableCoroutine { cont ->
+                    val webView = WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                    }
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+                    val cleanupAndResume = { result: String? ->
+                        if (cont.isActive) {
+                            webView.stopLoading()
+                            webView.destroy()
+                            cont.resume(result)
+                        }
+                    }
+
+                    cont.invokeOnCancellation {
+                        Handler(Looper.getMainLooper()).post {
+                            webView.stopLoading()
+                            webView.destroy()
+                        }
+                    }
+
+                    var settled = false
+                    webView.webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            if (settled) return
+                            settled = true
+                            val js = """
+                                (function() {
+                                    var m = document.cookie.match(/csrftoken=([^;]+)/);
+                                    var csrf = m ? m[1] : '';
+                                    fetch('/api/v1/media/$mediaId/info/', {
+                                        headers: { 'X-IG-App-ID': '936619743392459', 'X-CSRFToken': csrf, 'X-Requested-With': 'XMLHttpRequest' },
+                                        credentials: 'include'
+                                    }).then(function(r) { return r.text(); }).then(function(t) {
+                                        window.__igApiRes = t;
+                                    }).catch(function() { window.__igApiRes = ''; });
+                                })();
+                            """.trimIndent()
+                            webView.evaluateJavascript(js, null)
+                            Handler(Looper.getMainLooper()).postDelayed({
+                                if (!cont.isActive) return@postDelayed
+                                webView.evaluateJavascript("window.__igApiRes || ''") { raw ->
+                                    val unescaped = runCatching {
+                                        org.json.JSONTokener(raw).nextValue()?.toString()
+                                    }.getOrNull()?.takeIf { it.startsWith("{") }
+                                    cleanupAndResume(unescaped)
+                                }
+                            }, 3000L)
+                        }
+                    }
+                    webView.loadUrl("https://www.instagram.com/p/$shortcode/")
+                }
+            }
+        }
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractViaWebView(pageUrl: String): String? = withContext(Dispatchers.Main) {

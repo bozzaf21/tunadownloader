@@ -32,6 +32,18 @@ fun cookiesToNetscape(cookieHeader: String, domain: String = ".instagram.com"): 
     return sb.toString()
 }
 
+/** Extracts a specific cookie value (e.g. csrftoken) from an HTTP Cookie header string. */
+fun extractCookieValue(cookieHeader: String?, name: String): String? {
+    if (cookieHeader.isNullOrBlank()) return null
+    for (part in cookieHeader.split(';')) {
+        val idx = part.indexOf('=')
+        if (idx > 0 && part.substring(0, idx).trim() == name) {
+            return part.substring(idx + 1).trim().takeIf { it.isNotEmpty() }
+        }
+    }
+    return null
+}
+
 /** Extracts an Instagram post/reel shortcode from a URL. */
 fun extractInstagramShortcode(url: String): String? =
     IG_SHORTCODE_REGEX.find(url)?.groupValues?.getOrNull(1)

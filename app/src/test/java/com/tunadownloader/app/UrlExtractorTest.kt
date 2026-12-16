@@ -54,4 +54,11 @@ class UrlExtractorTest {
         assertEquals("mp4", detectMediaExtension(mp4, "application/octet-stream"))
         assertNull(detectMediaExtension(html, "text/html"))
     }
+
+    @Test
+    fun extractsCookieValueByName() {
+        val header = "sessionid=abc; csrftoken=tok123; ds_user_id=99"
+        assertEquals("tok123", extractCookieValue(header, "csrftoken"))
+        assertNull(extractCookieValue(header, "missing"))
+    }
 }
