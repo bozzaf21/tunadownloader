@@ -43,4 +43,15 @@ class UrlExtractorTest {
         val html = """<meta property="og:image" content="https://cdn.example.com/a.jpg?x=1&amp;y=2" />"""
         assertEquals("https://cdn.example.com/a.jpg?x=1&y=2", extractMediaUrlFromHtml(html))
     }
+
+    @Test
+    fun detectsMediaExtensionFromMagicBytesAndRejectsHtml() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+        val mp4 = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        val html = "<!DOCTYPE html>".toByteArray()
+
+        assertEquals("jpg", detectMediaExtension(jpeg, "application/octet-stream"))
+        assertEquals("mp4", detectMediaExtension(mp4, "application/octet-stream"))
+        assertNull(detectMediaExtension(html, "text/html"))
+    }
 }

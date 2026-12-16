@@ -232,11 +232,44 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     tvStatus.text = "Đang thử chế độ dự phòng (ảnh / trình duyệt)..."
                 }
-                val savedFiles = MediaFallback(applicationContext).download(url, downloadDir)
-                withContext(Dispatchers.Main) {
-                    if (savedFiles.isNotEmpty()) {
+                val fallback = MediaFallback(applicationContext).download(url, downloadDir)
+                if (fallback.files.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
                         progressBar.progress = 100
-                        tvStatus.text = "Đã tải xong ${savedFiles.size} file vào Downloads/SocialDownloader"
+                        tvStatus.text = "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader"
+                        btnDownload.isEnabled = true
+                    }
+                    return@launch
+                }
+
+                val hlsSuccess = fallback.streamUrl?.let { streamUrl ->
+                    runCatching {
+                        val hlsReq = YoutubeDLRequest(streamUrl).apply {
+                            addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.mp4")
+                            addOption("-f", "best[ext=mp4]/best")
+                            addOption("--referer", url)
+                            if (!fallback.cookieHeader.isNullOrBlank()) {
+                                addOption("--add-header", "Cookie:${fallback.cookieHeader}")
+                            }
+                        }
+                        YoutubeDL.getInstance().execute(hlsReq) { progress, etaInSeconds, _ ->
+                            runOnUiThread {
+                                if (progress >= 0f) {
+                                    val pct = progress.toInt().coerceIn(0, 100)
+                                    progressBar.progress = pct
+                                    tvStatus.text = "Đang tải video: $pct% (còn ${etaInSeconds}s)"
+                                }
+                            }
+                        }
+                        scanDownloadDir(downloadDir)
+                        true
+                    }.getOrDefault(false)
+                } ?: false
+
+                withContext(Dispatchers.Main) {
+                    if (hlsSuccess) {
+                        progressBar.progress = 100
+                        tvStatus.text = "Tải video xong! Đã lưu tại Downloads/SocialDownloader"
                     } else {
                         tvStatus.text = "Tải thất bại: ${e.message}"
                     }

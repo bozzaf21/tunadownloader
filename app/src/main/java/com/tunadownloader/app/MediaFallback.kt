@@ -18,17 +18,23 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.coroutines.resume
 
+data class FallbackResult(
+    val files: List<File> = emptyList(),
+    val streamUrl: String? = null,
+    val cookieHeader: String? = null
+)
+
 /**
  * Fallback media downloader when yt-dlp fails (e.g. Instagram photo/carousel posts,
  * Facebook share/photo posts, or sites blocking non-browser TLS fingerprints with 403).
  */
 class MediaFallback(private val context: Context) {
 
-    suspend fun download(pageUrl: String, downloadDir: File): List<File> {
+    suspend fun download(pageUrl: String, downloadDir: File): FallbackResult {
         val shortcode = extractInstagramShortcode(pageUrl)
         if (shortcode != null) {
             val igFiles = tryInstagramApiOrEmbed(shortcode, downloadDir)
-            if (igFiles.isNotEmpty()) return igFiles
+            if (igFiles.isNotEmpty()) return FallbackResult(files = igFiles)
         }
 
         val cookieHeader = CookieManager.getInstance().getCookie(pageUrl)
@@ -38,23 +44,34 @@ class MediaFallback(private val context: Context) {
         }.getOrNull()
 
         if (directUrl != null) {
-            downloadFile(directUrl, cookieHeader, downloadDir)?.let { return listOf(it) }
+            if (isHlsUrl(directUrl)) {
+                return FallbackResult(streamUrl = directUrl, cookieHeader = cookieHeader)
+            }
+            downloadFile(directUrl, cookieHeader, downloadDir)?.let {
+                return FallbackResult(files = listOf(it))
+            }
         }
 
         val webViewMediaUrl = extractViaWebView(pageUrl)
         if (webViewMediaUrl != null) {
             val wvCookies = CookieManager.getInstance().getCookie(pageUrl)
-            downloadFile(webViewMediaUrl, wvCookies, downloadDir)?.let { return listOf(it) }
+            if (isHlsUrl(webViewMediaUrl)) {
+                return FallbackResult(streamUrl = webViewMediaUrl, cookieHeader = wvCookies)
+            }
+            downloadFile(webViewMediaUrl, wvCookies, downloadDir)?.let {
+                return FallbackResult(files = listOf(it))
+            }
         }
 
-        return emptyList()
+        return FallbackResult()
     }
+
+    private fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
 
     private fun tryInstagramApiOrEmbed(shortcode: String, downloadDir: File): List<File> {
         val cookieHeader = CookieManager.getInstance().getCookie("https://www.instagram.com")
         val mediaId = instagramShortcodeToMediaId(shortcode)
 
-        // 1) Try Instagram web API (supports carousels & high-res images/videos when logged in)
         val apiUrls = runCatching {
             val apiUrl = "https://www.instagram.com/api/v1/media/$mediaId/info/"
             val jsonText = fetchText(apiUrl, cookieHeader, mapOf("X-IG-App-ID" to "936619743392459"))
@@ -65,7 +82,6 @@ class MediaFallback(private val context: Context) {
             return apiUrls.mapNotNull { mediaUrl -> downloadFile(mediaUrl, cookieHeader, downloadDir) }
         }
 
-        // 2) Fallback to public embed HTML (works without login for many public posts)
         val embedUrl = runCatching {
             val html = fetchText("https://www.instagram.com/p/$shortcode/embed/captioned/", cookieHeader)
             extractMediaUrlFromHtml(html)
@@ -111,7 +127,7 @@ class MediaFallback(private val context: Context) {
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractViaWebView(pageUrl: String): String? = withContext(Dispatchers.Main) {
-        withTimeoutOrNull(12_000L) {
+        withTimeoutOrNull(14_000L) {
             suspendCancellableCoroutine { cont ->
                 val webView = WebView(context).apply {
                     settings.javaScriptEnabled = true
@@ -138,13 +154,22 @@ class MediaFallback(private val context: Context) {
 
                 val jsExtract = """
                     (function() {
+                        var fvKey = Object.keys(window).find(function(k) { return k.indexOf('flashvars_') === 0 && window[k] && window[k].mediaDefinitions; });
+                        if (fvKey) {
+                            var defs = window[fvKey].mediaDefinitions.filter(function(d) { return d.videoUrl; });
+                            var mp4s = defs.filter(function(d) { return d.format === 'mp4'; });
+                            var pick = mp4s.length ? mp4s[mp4s.length - 1] : defs[0];
+                            if (pick && pick.videoUrl) return pick.videoUrl;
+                        }
                         var v = document.querySelector('video source[src], video[src]');
                         if (v && v.src && v.src.indexOf('blob:') !== 0) return v.src;
                         var ogV = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]');
                         if (ogV && ogV.content) return ogV.content;
-                        var html = document.documentElement.innerHTML;
-                        var mp4 = html.match(/https?:\/\/[^"'\\\s]+\.mp4[^"'\\\s]*/i);
-                        if (mp4) return mp4[0].replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+                        var html = document.documentElement.innerHTML.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
+                        var mp4 = html.match(/https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/i);
+                        if (mp4) return mp4[0];
+                        var m3u8 = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
+                        if (m3u8) return m3u8[0];
                         var ogI = document.querySelector('meta[property="og:image"]');
                         if (ogI && ogI.content) return ogI.content;
                         var imgs = Array.from(document.querySelectorAll('img[src*="scontent"]'));
@@ -166,7 +191,7 @@ class MediaFallback(private val context: Context) {
                                     ?.takeIf { it.startsWith("http") }
                                 cleanupAndResume(cleaned)
                             }
-                        }, 2000L)
+                        }, 2500L)
                     }
                 }
                 webView.loadUrl(pageUrl)
@@ -186,19 +211,25 @@ class MediaFallback(private val context: Context) {
     private fun downloadFile(mediaUrl: String, cookieHeader: String?, downloadDir: File): File? {
         return runCatching {
             val conn = openConnection(mediaUrl, cookieHeader)
+            if (conn.responseCode !in 200..299) return null
             val contentType = conn.contentType.orEmpty()
-            val ext = when {
-                contentType.contains("video") || mediaUrl.contains(".mp4", ignoreCase = true) -> "mp4"
-                contentType.contains("png") -> "png"
-                contentType.contains("webp") -> "webp"
-                else -> "jpg"
-            }
-            val outFile = File(downloadDir, "media_${System.currentTimeMillis()}_${(100..999).random()}.$ext")
+            if (contentType.startsWith("text/", ignoreCase = true)) return null
+
             conn.inputStream.use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
+                val header = ByteArray(16)
+                val read = input.read(header)
+                if (read <= 0) return null
+                val slice = if (read == header.size) header else header.copyOf(read)
+                val ext = detectMediaExtension(slice, contentType) ?: return null
+
+                val outFile = File(downloadDir, "media_${System.currentTimeMillis()}_${(100..999).random()}.$ext")
+                outFile.outputStream().use { output ->
+                    output.write(slice)
+                    input.copyTo(output)
+                }
+                MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
+                outFile
             }
-            MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
-            outFile
         }.getOrNull()
     }
 

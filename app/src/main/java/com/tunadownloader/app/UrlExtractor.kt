@@ -57,3 +57,34 @@ fun extractMediaUrlFromHtml(html: String): String? {
         ?: return null
     return raw.replace("&amp;", "&").replace("\\u0026", "&")
 }
+
+/** Detects real image/video extension from magic bytes or Content-Type; returns null for HTML/unknown data. */
+fun detectMediaExtension(header: ByteArray, contentType: String): String? {
+    if (header.size >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) {
+        return "jpg"
+    }
+    if (header.size >= 4 && header[0] == 0x89.toByte() && header[1] == 0x50.toByte() && header[2] == 0x4E.toByte() && header[3] == 0x47.toByte()) {
+        return "png"
+    }
+    if (header.size >= 12 &&
+        header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+        header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
+        header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() &&
+        header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte()
+    ) {
+        return "webp"
+    }
+    if (header.size >= 8 &&
+        header[4] == 'f'.code.toByte() && header[5] == 't'.code.toByte() &&
+        header[6] == 'y'.code.toByte() && header[7] == 'p'.code.toByte()
+    ) {
+        return "mp4"
+    }
+    return when {
+        contentType.contains("video/mp4", ignoreCase = true) -> "mp4"
+        contentType.contains("image/jpeg", ignoreCase = true) -> "jpg"
+        contentType.contains("image/png", ignoreCase = true) -> "png"
+        contentType.contains("image/webp", ignoreCase = true) -> "webp"
+        else -> null
+    }
+}
