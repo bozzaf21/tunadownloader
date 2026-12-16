@@ -6,6 +6,8 @@ import android.media.MediaScannerConnection
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
@@ -41,23 +43,6 @@ class MediaFallback(private val context: Context) {
             if (igResult.files.isNotEmpty()) return igResult
         }
 
-        val cookieHeader = CookieManager.getInstance().getCookie(pageUrl)
-        val isMultiImageSocial = pageUrl.contains("facebook.com", ignoreCase = true) ||
-            pageUrl.contains("x.com", ignoreCase = true) ||
-            pageUrl.contains("twitter.com", ignoreCase = true)
-
-        if (!isMultiImageSocial) {
-            val directUrls = runCatching {
-                extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
-            }.getOrDefault(emptyList())
-            val first = directUrls.firstOrNull()
-            if (first != null && isHlsUrl(first)) {
-                return FallbackResult(streamUrl = first, cookieHeader = cookieHeader)
-            }
-            val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir)
-            if (files.isNotEmpty()) return FallbackResult(files = files)
-        }
-
         val webViewUrls = extractAllViaWebView(pageUrl)
         if (webViewUrls.isNotEmpty()) {
             val wvCookies = CookieManager.getInstance().getCookie(pageUrl)
@@ -69,13 +54,16 @@ class MediaFallback(private val context: Context) {
             if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
-        if (isMultiImageSocial) {
-            val directUrls = runCatching {
-                extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
-            }.getOrDefault(emptyList())
-            val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir)
-            if (files.isNotEmpty()) return FallbackResult(files = files)
+        val cookieHeader = CookieManager.getInstance().getCookie(pageUrl)
+        val directUrls = runCatching {
+            extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
+        }.getOrDefault(emptyList())
+        val firstDirect = directUrls.firstOrNull()
+        if (firstDirect != null && isHlsUrl(firstDirect)) {
+            return FallbackResult(streamUrl = firstDirect, cookieHeader = cookieHeader)
         }
+        val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir)
+        if (files.isNotEmpty()) return FallbackResult(files = files)
 
         return FallbackResult()
     }
@@ -304,15 +292,17 @@ class MediaFallback(private val context: Context) {
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractAllViaWebView(pageUrl: String): List<String> = withContext(Dispatchers.Main) {
-        withTimeoutOrNull(15_000L) {
+        withTimeoutOrNull(18_000L) {
             suspendCancellableCoroutine { cont ->
                 val webView = WebView(context).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = true
+                    settings.mediaPlaybackRequiresUserGesture = false
                 }
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+                val interceptedVideo = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
                 val cleanupAndResume = { result: List<String> ->
                     if (cont.isActive) {
@@ -372,11 +362,27 @@ class MediaFallback(private val context: Context) {
 
                 var settled = false
                 webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val reqUrl = request?.url?.toString()
+                        if (reqUrl != null && isVideoStreamUrl(reqUrl)) {
+                            interceptedVideo.compareAndSet(null, reqUrl)
+                        }
+                        return super.shouldInterceptRequest(view, request)
+                    }
+
                     override fun onPageFinished(view: WebView?, url: String?) {
                         if (settled) return
                         settled = true
                         Handler(Looper.getMainLooper()).postDelayed({
                             if (!cont.isActive) return@postDelayed
+                            val sniffed = interceptedVideo.get()
+                            if (sniffed != null) {
+                                cleanupAndResume(listOf(sniffed))
+                                return@postDelayed
+                            }
                             webView.evaluateJavascript(jsExtract) { raw ->
                                 val urls = runCatching {
                                     val jsonStr = org.json.JSONTokener(raw).nextValue()?.toString() ?: "[]"
@@ -387,7 +393,7 @@ class MediaFallback(private val context: Context) {
                                 }.getOrDefault(emptyList())
                                 cleanupAndResume(urls)
                             }
-                        }, 3000L)
+                        }, 4000L)
                     }
                 }
                 if (pageUrl.contains("pornhub.", ignoreCase = true)) {

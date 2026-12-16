@@ -85,6 +85,15 @@ fun extractAllMediaUrlsFromHtml(html: String): List<String> {
     return urls.toList()
 }
 
+/** Returns true if a network request URL looks like a direct video or HLS manifest (ignoring ads/segments). */
+fun isVideoStreamUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+    if (lower.contains("doubleclick") || lower.contains("googlesyndication") || lower.contains("/ads/")) return false
+    val path = lower.substringBefore('?')
+    return path.endsWith(".m3u8") || path.endsWith(".mp4") || lower.contains(".m3u8?") || lower.contains(".mp4?")
+}
+
 /** Detects real image/video extension from magic bytes or Content-Type; returns null for HTML/unknown data. */
 fun detectMediaExtension(header: ByteArray, contentType: String): String? {
     if (header.size >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) {

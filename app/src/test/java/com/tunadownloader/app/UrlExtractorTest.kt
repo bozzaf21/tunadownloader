@@ -73,4 +73,12 @@ class UrlExtractorTest {
             extractAllMediaUrlsFromHtml(html)
         )
     }
+
+    @Test
+    fun identifiesVideoStreamUrlsAndIgnoresAdsOrImages() {
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/hls/master.m3u8?token=abc"))
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/video/1080p.mp4"))
+        assertEquals(false, isVideoStreamUrl("https://cdn.example.com/thumb.jpg"))
+        assertEquals(false, isVideoStreamUrl("https://doubleclick.net/ads/promo.mp4"))
+    }
 }
