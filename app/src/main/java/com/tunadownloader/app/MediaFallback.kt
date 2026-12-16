@@ -21,7 +21,8 @@ import kotlin.coroutines.resume
 data class FallbackResult(
     val files: List<File> = emptyList(),
     val streamUrl: String? = null,
-    val cookieHeader: String? = null
+    val cookieHeader: String? = null,
+    val note: String? = null
 )
 
 /**
@@ -33,8 +34,8 @@ class MediaFallback(private val context: Context) {
     suspend fun download(pageUrl: String, downloadDir: File): FallbackResult {
         val shortcode = extractInstagramShortcode(pageUrl)
         if (shortcode != null) {
-            val igFiles = tryInstagramApiOrEmbed(shortcode, downloadDir)
-            if (igFiles.isNotEmpty()) return FallbackResult(files = igFiles)
+            val igResult = tryInstagramApiOrEmbed(shortcode, downloadDir)
+            if (igResult.files.isNotEmpty()) return igResult
         }
 
         val cookieHeader = CookieManager.getInstance().getCookie(pageUrl)
@@ -68,7 +69,7 @@ class MediaFallback(private val context: Context) {
 
     private fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
 
-    private suspend fun tryInstagramApiOrEmbed(shortcode: String, downloadDir: File): List<File> {
+    private suspend fun tryInstagramApiOrEmbed(shortcode: String, downloadDir: File): FallbackResult {
         val cookieHeader = CookieManager.getInstance().getCookie("https://www.instagram.com")
         val mediaId = instagramShortcodeToMediaId(shortcode)
         val igHeaders = buildMap {
@@ -80,6 +81,7 @@ class MediaFallback(private val context: Context) {
 
         val endpoints = listOf(
             "https://www.instagram.com/api/v1/media/$mediaId/info/",
+            "https://i.instagram.com/api/v1/media/$mediaId/info/",
             "https://www.instagram.com/p/$shortcode/?__a=1&__d=dis"
         )
         var apiUrls: List<String> = emptyList()
@@ -98,13 +100,21 @@ class MediaFallback(private val context: Context) {
         }
 
         if (apiUrls.isNotEmpty()) {
-            return apiUrls.mapNotNull { mediaUrl -> downloadFile(mediaUrl, cookieHeader, downloadDir) }
+            val files = apiUrls.mapNotNull { mediaUrl -> downloadFile(mediaUrl, cookieHeader, downloadDir) }
+            if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
         val embedUrl = runCatching {
             val html = fetchText("https://www.instagram.com/p/$shortcode/embed/captioned/", cookieHeader)
             extractMediaUrlFromHtml(html)
-        }.getOrNull() ?: runCatching {
+        }.getOrNull()
+        if (embedUrl != null) {
+            downloadFile(embedUrl, cookieHeader, downloadDir)?.let {
+                return FallbackResult(files = listOf(it))
+            }
+        }
+
+        val previewUrl = runCatching {
             val html = fetchText(
                 "https://www.instagram.com/p/$shortcode/",
                 null,
@@ -112,11 +122,15 @@ class MediaFallback(private val context: Context) {
             )
             extractMediaUrlFromHtml(html)
         }.getOrNull()
-
-        if (embedUrl != null) {
-            downloadFile(embedUrl, cookieHeader, downloadDir)?.let { return listOf(it) }
+        if (previewUrl != null) {
+            downloadFile(previewUrl, null, downloadDir)?.let {
+                return FallbackResult(
+                    files = listOf(it),
+                    note = "Đã tải ảnh xem trước (bị crop 640x640). Hãy bấm 'Đăng nhập (Instagram / Facebook)' -> Instagram để tải ảnh gốc full & đủ bộ!"
+                )
+            }
         }
-        return emptyList()
+        return FallbackResult()
     }
 
     private fun parseInstagramMediaJson(jsonText: String): List<String> {

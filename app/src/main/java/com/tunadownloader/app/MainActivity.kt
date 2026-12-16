@@ -176,6 +176,7 @@ class MainActivity : AppCompatActivity() {
         val saveCookiesIfLoggedIn = {
             val raw = cookieManager.getCookie(loginUrl)
             if (!raw.isNullOrBlank() && raw.contains(requiredCookie)) {
+                cookieManager.flush()
                 targetFile.writeText(cookiesToNetscape(raw, cookieDomain))
                 tvStatus.text = "Đã lưu cookie $title! Hãy thử tải lại."
                 true
@@ -252,7 +253,8 @@ class MainActivity : AppCompatActivity() {
                 if (fallback.files.isNotEmpty()) {
                     withContext(Dispatchers.Main) {
                         progressBar.progress = 100
-                        tvStatus.text = "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader"
+                        tvStatus.text = fallback.note
+                            ?: "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader"
                         btnDownload.isEnabled = true
                     }
                     return@launch
