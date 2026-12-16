@@ -61,4 +61,16 @@ class UrlExtractorTest {
         assertEquals("tok123", extractCookieValue(header, "csrftoken"))
         assertNull(extractCookieValue(header, "missing"))
     }
+
+    @Test
+    fun extractsMultipleOgImagesFromHtml() {
+        val html = """
+            <meta property="og:image" content="https://cdn.example.com/1.jpg?a=1&amp;b=2" />
+            <meta property="og:image" content="https://cdn.example.com/2.jpg" />
+        """.trimIndent()
+        assertEquals(
+            listOf("https://cdn.example.com/1.jpg?a=1&b=2", "https://cdn.example.com/2.jpg"),
+            extractAllMediaUrlsFromHtml(html)
+        )
+    }
 }

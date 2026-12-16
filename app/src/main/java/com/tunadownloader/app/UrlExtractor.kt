@@ -61,13 +61,28 @@ fun instagramShortcodeToMediaId(shortcode: String): String {
 }
 
 /** Extracts a video or image URL from HTML metadata or Instagram embed markup. */
-fun extractMediaUrlFromHtml(html: String): String? {
-    val raw = OG_VIDEO_REGEX.find(html)?.groupValues?.getOrNull(1)
-        ?: EMBED_IMAGE_REGEX.find(html)?.groupValues?.getOrNull(1)
-        ?: OG_IMAGE_REGEX.find(html)?.groupValues?.getOrNull(1)
-        ?: DISPLAY_URL_REGEX.find(html)?.groupValues?.getOrNull(1)
-        ?: return null
-    return raw.replace("&amp;", "&").replace("\\u0026", "&")
+fun extractMediaUrlFromHtml(html: String): String? =
+    extractAllMediaUrlsFromHtml(html).firstOrNull()
+
+/** Extracts all video or image URLs from HTML metadata or Instagram embed markup. */
+fun extractAllMediaUrlsFromHtml(html: String): List<String> {
+    val video = OG_VIDEO_REGEX.find(html)?.groupValues?.getOrNull(1)
+    if (video != null) {
+        return listOf(video.replace("&amp;", "&").replace("\\u0026", "&"))
+    }
+    val urls = linkedSetOf<String>()
+    EMBED_IMAGE_REGEX.findAll(html).forEach { m ->
+        m.groupValues.getOrNull(1)?.let { urls.add(it.replace("&amp;", "&").replace("\\u0026", "&")) }
+    }
+    OG_IMAGE_REGEX.findAll(html).forEach { m ->
+        m.groupValues.getOrNull(1)?.let { urls.add(it.replace("&amp;", "&").replace("\\u0026", "&")) }
+    }
+    if (urls.isEmpty()) {
+        DISPLAY_URL_REGEX.findAll(html).forEach { m ->
+            m.groupValues.getOrNull(1)?.let { urls.add(it.replace("&amp;", "&").replace("\\u0026", "&")) }
+        }
+    }
+    return urls.toList()
 }
 
 /** Detects real image/video extension from magic bytes or Content-Type; returns null for HTML/unknown data. */

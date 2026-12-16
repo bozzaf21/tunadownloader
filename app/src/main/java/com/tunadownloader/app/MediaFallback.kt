@@ -39,29 +39,39 @@ class MediaFallback(private val context: Context) {
         }
 
         val cookieHeader = CookieManager.getInstance().getCookie(pageUrl)
-        val directUrl = runCatching {
-            val html = fetchText(pageUrl, cookieHeader)
-            extractMediaUrlFromHtml(html)
-        }.getOrNull()
+        val isMultiImageSocial = pageUrl.contains("facebook.com", ignoreCase = true) ||
+            pageUrl.contains("x.com", ignoreCase = true) ||
+            pageUrl.contains("twitter.com", ignoreCase = true)
 
-        if (directUrl != null) {
-            if (isHlsUrl(directUrl)) {
-                return FallbackResult(streamUrl = directUrl, cookieHeader = cookieHeader)
+        if (!isMultiImageSocial) {
+            val directUrls = runCatching {
+                extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
+            }.getOrDefault(emptyList())
+            val first = directUrls.firstOrNull()
+            if (first != null && isHlsUrl(first)) {
+                return FallbackResult(streamUrl = first, cookieHeader = cookieHeader)
             }
-            downloadFile(directUrl, cookieHeader, downloadDir)?.let {
-                return FallbackResult(files = listOf(it))
-            }
+            val files = directUrls.mapNotNull { downloadFile(it, cookieHeader, downloadDir) }
+            if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
-        val webViewMediaUrl = extractViaWebView(pageUrl)
-        if (webViewMediaUrl != null) {
+        val webViewUrls = extractAllViaWebView(pageUrl)
+        if (webViewUrls.isNotEmpty()) {
             val wvCookies = CookieManager.getInstance().getCookie(pageUrl)
-            if (isHlsUrl(webViewMediaUrl)) {
-                return FallbackResult(streamUrl = webViewMediaUrl, cookieHeader = wvCookies)
+            val first = webViewUrls.first()
+            if (isHlsUrl(first)) {
+                return FallbackResult(streamUrl = first, cookieHeader = wvCookies)
             }
-            downloadFile(webViewMediaUrl, wvCookies, downloadDir)?.let {
-                return FallbackResult(files = listOf(it))
-            }
+            val files = webViewUrls.mapNotNull { downloadFile(it, wvCookies, downloadDir) }
+            if (files.isNotEmpty()) return FallbackResult(files = files)
+        }
+
+        if (isMultiImageSocial) {
+            val directUrls = runCatching {
+                extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
+            }.getOrDefault(emptyList())
+            val files = directUrls.mapNotNull { downloadFile(it, cookieHeader, downloadDir) }
+            if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
         return FallbackResult()
@@ -290,8 +300,8 @@ class MediaFallback(private val context: Context) {
         }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun extractViaWebView(pageUrl: String): String? = withContext(Dispatchers.Main) {
-        withTimeoutOrNull(14_000L) {
+    private suspend fun extractAllViaWebView(pageUrl: String): List<String> = withContext(Dispatchers.Main) {
+        withTimeoutOrNull(15_000L) {
             suspendCancellableCoroutine { cont ->
                 val webView = WebView(context).apply {
                     settings.javaScriptEnabled = true
@@ -301,7 +311,7 @@ class MediaFallback(private val context: Context) {
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
-                val cleanupAndResume = { result: String? ->
+                val cleanupAndResume = { result: List<String> ->
                     if (cont.isActive) {
                         webView.stopLoading()
                         webView.destroy()
@@ -323,23 +333,36 @@ class MediaFallback(private val context: Context) {
                             var defs = window[fvKey].mediaDefinitions.filter(function(d) { return d.videoUrl; });
                             var mp4s = defs.filter(function(d) { return d.format === 'mp4'; });
                             var pick = mp4s.length ? mp4s[mp4s.length - 1] : defs[0];
-                            if (pick && pick.videoUrl) return pick.videoUrl;
+                            if (pick && pick.videoUrl) return JSON.stringify([pick.videoUrl]);
                         }
                         var v = document.querySelector('video source[src], video[src]');
-                        if (v && v.src && v.src.indexOf('blob:') !== 0) return v.src;
+                        if (v && v.src && v.src.indexOf('blob:') !== 0) return JSON.stringify([v.src]);
                         var ogV = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]');
-                        if (ogV && ogV.content) return ogV.content;
+                        if (ogV && ogV.content) return JSON.stringify([ogV.content]);
                         var html = document.documentElement.innerHTML.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
                         var mp4 = html.match(/https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/i);
-                        if (mp4) return mp4[0];
+                        if (mp4) return JSON.stringify([mp4[0]]);
                         var m3u8 = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
-                        if (m3u8) return m3u8[0];
-                        var ogI = document.querySelector('meta[property="og:image"]');
-                        if (ogI && ogI.content) return ogI.content;
-                        var imgs = Array.from(document.querySelectorAll('img[src*="scontent"]'));
-                        imgs.sort(function(a, b) { return (b.naturalWidth * b.naturalHeight) - (a.naturalWidth * a.naturalHeight); });
-                        if (imgs.length > 0) return imgs[0].src;
-                        return '';
+                        if (m3u8) return JSON.stringify([m3u8[0]]);
+
+                        var set = {};
+                        document.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(function(img) {
+                            var u = img.src.replace(/([?&]name=)[^&]+/, '$1large');
+                            set[u] = 1;
+                        });
+                        document.querySelectorAll('img[src*="scontent"]').forEach(function(img) {
+                            if (img.naturalWidth >= 250 && img.naturalHeight >= 250) {
+                                set[img.src] = 1;
+                            }
+                        });
+                        var imgs = Object.keys(set);
+                        if (imgs.length > 0) return JSON.stringify(imgs);
+
+                        var ogImgs = [];
+                        document.querySelectorAll('meta[property="og:image"]').forEach(function(m) {
+                            if (m.content) ogImgs.push(m.content);
+                        });
+                        return ogImgs.length ? JSON.stringify(ogImgs) : '[]';
                     })();
                 """.trimIndent()
 
@@ -351,16 +374,21 @@ class MediaFallback(private val context: Context) {
                         Handler(Looper.getMainLooper()).postDelayed({
                             if (!cont.isActive) return@postDelayed
                             webView.evaluateJavascript(jsExtract) { raw ->
-                                val cleaned = raw?.trim()?.removeSurrounding("\"")
-                                    ?.takeIf { it.startsWith("http") }
-                                cleanupAndResume(cleaned)
+                                val urls = runCatching {
+                                    val jsonStr = org.json.JSONTokener(raw).nextValue()?.toString() ?: "[]"
+                                    val arr = org.json.JSONArray(jsonStr)
+                                    (0 until arr.length()).mapNotNull { i ->
+                                        arr.optString(i).takeIf { it.startsWith("http") }
+                                    }
+                                }.getOrDefault(emptyList())
+                                cleanupAndResume(urls)
                             }
-                        }, 2500L)
+                        }, 3000L)
                     }
                 }
                 webView.loadUrl(pageUrl)
             }
-        }
+        } ?: emptyList()
     }
 
     private fun fetchText(
