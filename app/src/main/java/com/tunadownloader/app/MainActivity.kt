@@ -27,8 +27,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
@@ -41,6 +39,8 @@ class MainActivity : AppCompatActivity() {
 
     private val igCookiesFile: File
         get() = File(filesDir, "ig_cookies.txt")
+    private val fbCookiesFile: File
+        get() = File(filesDir, "fb_cookies.txt")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,7 +53,6 @@ class MainActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvStatus)
 
         requestLegacyStorageIfNeeded()
-        updateIgButtonLabel()
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -90,7 +89,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnIgLogin.setOnClickListener {
-            showInstagramLoginDialog()
+            AlertDialog.Builder(this)
+                .setTitle("Chọn nền tảng đăng nhập")
+                .setItems(arrayOf("Instagram", "Facebook")) { _, which ->
+                    if (which == 0) {
+                        showWebLoginDialog(
+                            title = "Đăng nhập Instagram",
+                            loginUrl = "https://www.instagram.com/accounts/login/",
+                            cookieDomain = ".instagram.com",
+                            requiredCookie = "sessionid=",
+                            targetFile = igCookiesFile
+                        )
+                    } else {
+                        showWebLoginDialog(
+                            title = "Đăng nhập Facebook",
+                            loginUrl = "https://m.facebook.com/login/",
+                            cookieDomain = ".facebook.com",
+                            requiredCookie = "c_user=",
+                            targetFile = fbCookiesFile
+                        )
+                    }
+                }
+                .show()
         }
     }
 
@@ -120,16 +140,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateIgButtonLabel() {
-        btnIgLogin.text = if (igCookiesFile.exists()) {
-            "Instagram: Đã lưu Cookie (nhấn để đăng nhập lại)"
-        } else {
-            "Đăng nhập Instagram (nếu bị chặn)"
-        }
-    }
-
     @SuppressLint("SetJavaScriptEnabled")
-    private fun showInstagramLoginDialog() {
+    private fun showWebLoginDialog(
+        title: String,
+        loginUrl: String,
+        cookieDomain: String,
+        requiredCookie: String,
+        targetFile: File
+    ) {
         val webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -140,11 +158,10 @@ class MainActivity : AppCompatActivity() {
 
         var dialog: AlertDialog? = null
         val saveCookiesIfLoggedIn = {
-            val raw = cookieManager.getCookie("https://www.instagram.com")
-            if (!raw.isNullOrBlank() && raw.contains("sessionid=")) {
-                igCookiesFile.writeText(cookiesToNetscape(raw))
-                updateIgButtonLabel()
-                tvStatus.text = "Đã lưu cookie Instagram! Hãy thử tải lại."
+            val raw = cookieManager.getCookie(loginUrl)
+            if (!raw.isNullOrBlank() && raw.contains(requiredCookie)) {
+                targetFile.writeText(cookiesToNetscape(raw, cookieDomain))
+                tvStatus.text = "Đã lưu cookie $title! Hãy thử tải lại."
                 true
             } else {
                 false
@@ -159,9 +176,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        webView.loadUrl("https://www.instagram.com/accounts/login/")
+        webView.loadUrl(loginUrl)
         dialog = AlertDialog.Builder(this)
-            .setTitle("Đăng nhập Instagram")
+            .setTitle(title)
             .setView(webView)
             .setNegativeButton("Đóng") { d, _ ->
                 saveCookiesIfLoggedIn()
@@ -188,6 +205,8 @@ class MainActivity : AppCompatActivity() {
                     addOption("-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best")
                     if (url.contains("instagram.com", ignoreCase = true) && igCookiesFile.exists()) {
                         addOption("--cookies", igCookiesFile.absolutePath)
+                    } else if (url.contains("facebook.com", ignoreCase = true) && fbCookiesFile.exists()) {
+                        addOption("--cookies", fbCookiesFile.absolutePath)
                     }
                 }
 
@@ -210,45 +229,19 @@ class MainActivity : AppCompatActivity() {
                     btnDownload.isEnabled = true
                 }
             } catch (e: Exception) {
-                val savedImage = tryDownloadImageFallback(url, downloadDir)
                 withContext(Dispatchers.Main) {
-                    if (savedImage != null) {
+                    tvStatus.text = "Đang thử chế độ dự phòng (ảnh / trình duyệt)..."
+                }
+                val savedFiles = MediaFallback(applicationContext).download(url, downloadDir)
+                withContext(Dispatchers.Main) {
+                    if (savedFiles.isNotEmpty()) {
                         progressBar.progress = 100
-                        tvStatus.text = "Đã tải ảnh xong! Lưu tại Downloads/SocialDownloader/${savedImage.name}"
+                        tvStatus.text = "Đã tải xong ${savedFiles.size} file vào Downloads/SocialDownloader"
                     } else {
                         tvStatus.text = "Tải thất bại: ${e.message}"
                     }
                     btnDownload.isEnabled = true
                 }
-            }
-        }
-    }
-
-    private fun tryDownloadImageFallback(pageUrl: String, downloadDir: File): File? {
-        return runCatching {
-            val cookieHeader = if (pageUrl.contains("instagram.com", ignoreCase = true)) {
-                CookieManager.getInstance().getCookie("https://www.instagram.com")
-            } else {
-                null
-            }
-            val html = openConnection(pageUrl, cookieHeader).inputStream.bufferedReader().readText()
-            val imageUrl = extractImageUrlFromHtml(html) ?: return null
-            val outFile = File(downloadDir, "image_${System.currentTimeMillis()}.jpg")
-            openConnection(imageUrl, cookieHeader).inputStream.use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
-            }
-            MediaScannerConnection.scanFile(applicationContext, arrayOf(outFile.absolutePath), null, null)
-            outFile
-        }.getOrNull()
-    }
-
-    private fun openConnection(targetUrl: String, cookieHeader: String?): HttpURLConnection {
-        return (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 15_000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/125.0 Mobile Safari/537.36")
-            if (!cookieHeader.isNullOrBlank()) {
-                setRequestProperty("Cookie", cookieHeader)
             }
         }
     }

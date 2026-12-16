@@ -32,8 +32,15 @@ class UrlExtractorTest {
     }
 
     @Test
+    fun extractsInstagramShortcodeAndConvertsToMediaId() {
+        val shortcode = extractInstagramShortcode("https://www.instagram.com/p/Dg0BX7YREfb/?igsh=abc")
+        assertEquals("Dg0BX7YREfb", shortcode)
+        assertEquals("3592776298732079067", instagramShortcodeToMediaId("Dg0BX7YREfb"))
+    }
+
+    @Test
     fun extractsOgImageAndUnescapesAmpersand() {
         val html = """<meta property="og:image" content="https://cdn.example.com/a.jpg?x=1&amp;y=2" />"""
-        assertEquals("https://cdn.example.com/a.jpg?x=1&y=2", extractImageUrlFromHtml(html))
+        assertEquals("https://cdn.example.com/a.jpg?x=1&y=2", extractMediaUrlFromHtml(html))
     }
 }

@@ -1,8 +1,14 @@
 package com.tunadownloader.app
 
+import java.math.BigInteger
+
 private val URL_REGEX = Regex("""https?://[^\s<>"{}|\\^`\[\]]+""")
+private val OG_VIDEO_REGEX = Regex("""<meta[^>]+property=["']og:video(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 private val OG_IMAGE_REGEX = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 private val DISPLAY_URL_REGEX = Regex(""""display_url"\s*:\s*"([^"]+)"""")
+private val EMBED_IMAGE_REGEX = Regex("""class=["']EmbeddedMediaImage["'][^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val IG_SHORTCODE_REGEX = Regex("""instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+private const val IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 /** Extracts the first http/https URL from shared text, trimming trailing punctuation. */
 fun extractUrl(text: String): String? {
@@ -26,9 +32,27 @@ fun cookiesToNetscape(cookieHeader: String, domain: String = ".instagram.com"): 
     return sb.toString()
 }
 
-/** Extracts an image URL from HTML metadata (og:image or Instagram display_url). */
-fun extractImageUrlFromHtml(html: String): String? {
-    val raw = OG_IMAGE_REGEX.find(html)?.groupValues?.getOrNull(1)
+/** Extracts an Instagram post/reel shortcode from a URL. */
+fun extractInstagramShortcode(url: String): String? =
+    IG_SHORTCODE_REGEX.find(url)?.groupValues?.getOrNull(1)
+
+/** Converts an Instagram shortcode to its numeric media ID for the web API. */
+fun instagramShortcodeToMediaId(shortcode: String): String {
+    var id = BigInteger.ZERO
+    val base = BigInteger.valueOf(64)
+    for (ch in shortcode) {
+        val idx = IG_ALPHABET.indexOf(ch)
+        if (idx < 0) break
+        id = id.multiply(base).add(BigInteger.valueOf(idx.toLong()))
+    }
+    return id.toString()
+}
+
+/** Extracts a video or image URL from HTML metadata or Instagram embed markup. */
+fun extractMediaUrlFromHtml(html: String): String? {
+    val raw = OG_VIDEO_REGEX.find(html)?.groupValues?.getOrNull(1)
+        ?: EMBED_IMAGE_REGEX.find(html)?.groupValues?.getOrNull(1)
+        ?: OG_IMAGE_REGEX.find(html)?.groupValues?.getOrNull(1)
         ?: DISPLAY_URL_REGEX.find(html)?.groupValues?.getOrNull(1)
         ?: return null
     return raw.replace("&amp;", "&").replace("\\u0026", "&")
