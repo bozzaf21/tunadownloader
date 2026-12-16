@@ -178,15 +178,26 @@ class MainActivity : AppCompatActivity() {
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.userAgentString =
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
         }
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
         val cookieCheckUrl = "https://${Uri.parse(loginUrl).host}"
+        val rootCheckUrl = "https://${cookieDomain.trimStart('.')}"
+        val readCookies = {
+            listOfNotNull(
+                cookieManager.getCookie(cookieCheckUrl),
+                cookieManager.getCookie(rootCheckUrl)
+            ).joinToString("; ")
+        }
         val saveCookiesIfLoggedIn = {
-            val raw = cookieManager.getCookie(cookieCheckUrl)
-            if (!raw.isNullOrBlank() && raw.contains(requiredCookie)) {
+            val raw = readCookies()
+            val hasAuth = raw.contains(requiredCookie) ||
+                (cookieDomain == ".instagram.com" && raw.contains("ds_user_id="))
+            if (raw.isNotBlank() && hasAuth) {
                 cookieManager.flush()
                 targetFile.writeText(cookiesToNetscape(raw, cookieDomain))
                 tvStatus.text = "Đã lưu cookie $title! Hãy thử tải lại."
@@ -218,7 +229,13 @@ class MainActivity : AppCompatActivity() {
         val closeBtn = Button(this).apply {
             text = "Đóng ($title)"
             setOnClickListener {
-                saveCookiesIfLoggedIn()
+                if (!saveCookiesIfLoggedIn()) {
+                    val keys = readCookies().split(';')
+                        .mapNotNull { it.substringBefore('=').trim().takeIf { k -> k.isNotEmpty() } }
+                        .distinct()
+                        .joinToString(", ")
+                    tvStatus.text = "Chưa thấy cookie đăng nhập ($keys). Hãy đăng nhập xong trong trình duyệt rồi đóng."
+                }
                 dialog.dismiss()
             }
         }
