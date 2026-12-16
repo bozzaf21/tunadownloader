@@ -35,7 +35,7 @@ class UrlExtractorTest {
     fun extractsInstagramShortcodeAndConvertsToMediaId() {
         val shortcode = extractInstagramShortcode("https://www.instagram.com/p/Dg0BX7YREfb/?igsh=abc")
         assertEquals("Dg0BX7YREfb", shortcode)
-        assertEquals("3592776298732079067", instagramShortcodeToMediaId("Dg0BX7YREfb"))
+        assertEquals("4049868007265290203", instagramShortcodeToMediaId("Dg0BX7YREfb"))
     }
 
     @Test
