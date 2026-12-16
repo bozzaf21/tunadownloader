@@ -428,13 +428,15 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val currentVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0")
-                val conn = (URL("https://api.github.com/repos/bozzaf21/tunadownloader/releases/latest").openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("Accept", "application/vnd.github+json")
+                val latestConn = (URL("https://github.com/bozzaf21/tunadownloader/releases/latest").openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
                     connectTimeout = 15_000
                     readTimeout = 15_000
                 }
-                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-                val tagName = json.optString("tag_name")
+                val location = latestConn.getHeaderField("Location").orEmpty()
+                val tagName = location.substringAfterLast('/').takeIf { it.startsWith("v") }
+                    ?: throw IllegalStateException("Không đọc được phiên bản mới (HTTP ${latestConn.responseCode})")
+
                 if (tagName == "v$currentVer") {
                     withContext(Dispatchers.Main) {
                         tvStatus.text = "App đang ở bản mới nhất ($tagName)."
@@ -443,25 +445,13 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                val assets = json.optJSONArray("assets")
                 val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
-                var downloadUrl: String? = null
-                var universalUrl: String? = null
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.getJSONObject(i)
-                        val name = asset.optString("name")
-                        val url = asset.optString("browser_download_url")
-                        if (primaryAbi.isNotEmpty() && name.contains(primaryAbi) && name.endsWith(".apk")) {
-                            downloadUrl = url
-                            break
-                        }
-                        if (name.contains("universal") && name.endsWith(".apk")) {
-                            universalUrl = url
-                        }
-                    }
+                val apkName = if (primaryAbi == "arm64-v8a" || primaryAbi == "armeabi-v7a") {
+                    "app-$primaryAbi-debug.apk"
+                } else {
+                    "app-universal-debug.apk"
                 }
-                val apkUrl = downloadUrl ?: universalUrl ?: throw IllegalStateException("Không tìm thấy file APK trong Release $tagName")
+                val apkUrl = "https://github.com/bozzaf21/tunadownloader/releases/download/$tagName/$apkName"
 
                 withContext(Dispatchers.Main) {
                     tvStatus.text = "Đang tải bản $tagName..."
@@ -495,11 +485,6 @@ class MainActivity : AppCompatActivity() {
                     progressBar.progress = 100
                     btnUpdate.isEnabled = true
                     installApk(apkFile)
-                }
-            } catch (e: java.io.FileNotFoundException) {
-                withContext(Dispatchers.Main) {
-                    tvStatus.text = "Không thấy Release (404). Nếu repo GitHub đang để Private, hãy chuyển sang Public để dùng Cập nhật app."
-                    btnUpdate.isEnabled = true
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
