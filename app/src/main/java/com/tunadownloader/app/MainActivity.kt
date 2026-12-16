@@ -12,6 +12,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -164,7 +166,12 @@ class MainActivity : AppCompatActivity() {
         requiredCookie: String,
         targetFile: File
     ) {
+        val dialogHeight = (resources.displayMetrics.heightPixels * 0.65).toInt()
         val webView = WebView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dialogHeight)
+            minimumHeight = dialogHeight
+            isFocusable = true
+            isFocusableInTouchMode = true
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
         }
@@ -202,6 +209,10 @@ class MainActivity : AppCompatActivity() {
                 d.dismiss()
             }
             .show()
+        dialog.window?.clearFlags(
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        )
     }
 
     private fun startDownload(url: String) {
