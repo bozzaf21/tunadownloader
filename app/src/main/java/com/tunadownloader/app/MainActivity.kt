@@ -12,9 +12,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -109,23 +112,23 @@ class MainActivity : AppCompatActivity() {
         btnIgLogin.setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("Chọn nền tảng đăng nhập")
-                .setItems(arrayOf("Instagram", "Facebook")) { _, which ->
-                    if (which == 0) {
-                        showWebLoginDialog(
+                .setItems(arrayOf("Instagram", "Facebook", "Dán Cookie Instagram thủ công")) { _, which ->
+                    when (which) {
+                        0 -> showWebLoginDialog(
                             title = "Đăng nhập Instagram",
-                            loginUrl = "https://www.instagram.com/accounts/login/",
+                            loginUrl = "https://www.instagram.com/accounts/login/?next=/",
                             cookieDomain = ".instagram.com",
                             requiredCookie = "sessionid=",
                             targetFile = igCookiesFile
                         )
-                    } else {
-                        showWebLoginDialog(
+                        1 -> showWebLoginDialog(
                             title = "Đăng nhập Facebook",
                             loginUrl = "https://m.facebook.com/login/",
                             cookieDomain = ".facebook.com",
                             requiredCookie = "c_user=",
                             targetFile = fbCookiesFile
                         )
+                        else -> showManualCookieDialog()
                     }
                 }
                 .show()
@@ -178,8 +181,14 @@ class MainActivity : AppCompatActivity() {
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
             settings.userAgentString =
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            webChromeClient = WebChromeClient()
         }
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -249,10 +258,53 @@ class MainActivity : AppCompatActivity() {
             addView(closeBtn)
         }
 
+        val pollHandler = Handler(Looper.getMainLooper())
+        val pollTask = object : Runnable {
+            override fun run() {
+                if (!dialog.isShowing) return
+                if (saveCookiesIfLoggedIn()) {
+                    dialog.dismiss()
+                } else {
+                    pollHandler.postDelayed(this, 2000L)
+                }
+            }
+        }
+
         dialog.setContentView(container)
-        dialog.setOnDismissListener { webView.destroy() }
+        dialog.setOnDismissListener {
+            pollHandler.removeCallbacks(pollTask)
+            webView.destroy()
+        }
         dialog.show()
+        pollHandler.postDelayed(pollTask, 2000L)
         webView.loadUrl(loginUrl)
+    }
+
+    private fun showManualCookieDialog() {
+        val input = EditText(this).apply {
+            hint = "Dán chuỗi cookie (vd: sessionid=...; csrftoken=...)"
+            minLines = 3
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Dán Cookie Instagram")
+            .setView(input)
+            .setPositiveButton("Lưu") { _, _ ->
+                val raw = input.text.toString().trim()
+                if (raw.contains("sessionid=")) {
+                    val cm = CookieManager.getInstance()
+                    raw.split(';').forEach { part ->
+                        val trimmed = part.trim()
+                        if (trimmed.contains('=')) cm.setCookie("https://www.instagram.com", trimmed)
+                    }
+                    cm.flush()
+                    igCookiesFile.writeText(cookiesToNetscape(raw, ".instagram.com"))
+                    tvStatus.text = "Đã lưu cookie Instagram thủ công! Hãy thử tải lại."
+                } else {
+                    tvStatus.text = "Cookie phải chứa 'sessionid='."
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
     }
 
     private fun startDownload(url: String) {
