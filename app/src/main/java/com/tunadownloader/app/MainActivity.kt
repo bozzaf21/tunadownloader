@@ -2,6 +2,7 @@ package com.tunadownloader.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -13,12 +14,12 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -80,7 +81,8 @@ class MainActivity : AppCompatActivity() {
                 runCatching { YoutubeDL.getInstance().updateYoutubeDL(applicationContext) }
                 withContext(Dispatchers.Main) {
                     isInitialized = true
-                    tvStatus.text = "Đã khởi tạo xong. Sẵn sàng tải!"
+                    val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("?")
+                    tvStatus.text = "Đã khởi tạo xong (v$ver). Sẵn sàng tải!"
                     handleIncomingIntent(intent)
                 }
             } catch (e: Exception) {
@@ -166,12 +168,13 @@ class MainActivity : AppCompatActivity() {
         requiredCookie: String,
         targetFile: File
     ) {
-        val dialogHeight = (resources.displayMetrics.heightPixels * 0.65).toInt()
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
         val webView = WebView(this).apply {
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dialogHeight)
-            minimumHeight = dialogHeight
-            isFocusable = true
-            isFocusableInTouchMode = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
         }
@@ -179,7 +182,6 @@ class MainActivity : AppCompatActivity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-        var dialog: AlertDialog? = null
         val saveCookiesIfLoggedIn = {
             val raw = cookieManager.getCookie(loginUrl)
             if (!raw.isNullOrBlank() && raw.contains(requiredCookie)) {
@@ -195,24 +197,32 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (saveCookiesIfLoggedIn()) {
-                    dialog?.dismiss()
+                    dialog.dismiss()
                 }
             }
         }
 
-        webView.loadUrl(loginUrl)
-        dialog = AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(webView)
-            .setNegativeButton("Đóng") { d, _ ->
+        val closeBtn = Button(this).apply {
+            text = "Đóng ($title)"
+            setOnClickListener {
                 saveCookiesIfLoggedIn()
-                d.dismiss()
+                dialog.dismiss()
             }
-            .show()
-        dialog.window?.clearFlags(
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-        )
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(webView)
+            addView(closeBtn)
+        }
+
+        dialog.setContentView(container)
+        dialog.setOnDismissListener { webView.destroy() }
+        dialog.show()
+        webView.loadUrl(loginUrl)
     }
 
     private fun startDownload(url: String) {
