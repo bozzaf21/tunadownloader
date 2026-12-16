@@ -104,6 +104,13 @@ class MediaFallback(private val context: Context) {
         val embedUrl = runCatching {
             val html = fetchText("https://www.instagram.com/p/$shortcode/embed/captioned/", cookieHeader)
             extractMediaUrlFromHtml(html)
+        }.getOrNull() ?: runCatching {
+            val html = fetchText(
+                "https://www.instagram.com/p/$shortcode/",
+                null,
+                mapOf("User-Agent" to "facebookexternalhit/1.1")
+            )
+            extractMediaUrlFromHtml(html)
         }.getOrNull()
 
         if (embedUrl != null) {
@@ -115,6 +122,15 @@ class MediaFallback(private val context: Context) {
     private fun parseInstagramMediaJson(jsonText: String): List<String> {
         val root = JSONObject(jsonText)
         val urls = mutableListOf<String>()
+
+        val domUrls = root.optJSONArray("dom_urls")
+        if (domUrls != null && domUrls.length() > 0) {
+            for (i in 0 until domUrls.length()) {
+                val u = domUrls.optString(i)
+                if (u.isNotBlank()) urls.add(u)
+            }
+            if (urls.isNotEmpty()) return urls
+        }
 
         val items = root.optJSONArray("items")
         if (items != null && items.length() > 0) {
@@ -228,7 +244,24 @@ class MediaFallback(private val context: Context) {
                             webView.evaluateJavascript(js, null)
                             Handler(Looper.getMainLooper()).postDelayed({
                                 if (!cont.isActive) return@postDelayed
-                                webView.evaluateJavascript("window.__igApiRes || ''") { raw ->
+                                val collectJs = """
+                                    (function() {
+                                        if (window.__igApiRes && window.__igApiRes.trim().indexOf('{') === 0) return window.__igApiRes;
+                                        var set = {};
+                                        document.querySelectorAll('article video[src], main video[src]').forEach(function(v) {
+                                            if (v.src && v.src.indexOf('blob:') !== 0) set[v.src] = 1;
+                                        });
+                                        document.querySelectorAll('article img, main img').forEach(function(img) {
+                                            var s = img.src || '';
+                                            if (img.naturalWidth >= 200 && (s.indexOf('scontent') !== -1 || s.indexOf('fbcdn') !== -1 || s.indexOf('cdninstagram') !== -1)) {
+                                                set[s] = 1;
+                                            }
+                                        });
+                                        var list = Object.keys(set);
+                                        return list.length ? JSON.stringify({ dom_urls: list }) : '';
+                                    })();
+                                """.trimIndent()
+                                webView.evaluateJavascript(collectJs) { raw ->
                                     val unescaped = runCatching {
                                         org.json.JSONTokener(raw).nextValue()?.toString()
                                     }.getOrNull()?.takeIf { it.startsWith("{") }

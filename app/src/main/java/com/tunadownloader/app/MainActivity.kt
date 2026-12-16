@@ -218,7 +218,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val request = YoutubeDLRequest(url).apply {
                     addOption("-o", "${downloadDir.absolutePath}/%(title).80s.%(ext)s")
-                    addOption("-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best")
+                    addOption("-f", "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc][ext=mp4]/best[ext=mp4]/best")
                     if (url.contains("instagram.com", ignoreCase = true) && igCookiesFile.exists()) {
                         addOption("--cookies", igCookiesFile.absolutePath)
                     } else if (url.contains("facebook.com", ignoreCase = true) && fbCookiesFile.exists()) {
