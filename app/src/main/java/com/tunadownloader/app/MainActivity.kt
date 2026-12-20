@@ -321,6 +321,19 @@ class MainActivity : AppCompatActivity() {
             )
             if (!downloadDir.exists()) downloadDir.mkdirs()
 
+            if (isFacebookPhotoUrl(url)) {
+                val fbFallback = MediaFallback(applicationContext).download(url, downloadDir)
+                if (fbFallback.files.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        progressBar.progress = 100
+                        tvStatus.text = fbFallback.note
+                            ?: "Đã tải xong ${fbFallback.files.size} ảnh vào Downloads/SocialDownloader"
+                        btnDownload.isEnabled = true
+                    }
+                    return@launch
+                }
+            }
+
             try {
                 val request = YoutubeDLRequest(url).apply {
                     addOption("-o", "${downloadDir.absolutePath}/%(title).80s.%(ext)s")

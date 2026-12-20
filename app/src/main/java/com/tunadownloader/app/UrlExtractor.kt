@@ -44,6 +44,17 @@ fun extractCookieValue(cookieHeader: String?, name: String): String? {
     return null
 }
 
+/** Returns true for Facebook photo/post URLs where yt-dlp may mistakenly grab unrelated feed/comment videos. */
+fun isFacebookPhotoUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    if (!lower.contains("facebook.com/") && !lower.contains("fb.com/")) return false
+    return lower.contains("/share/p/") ||
+        lower.contains("/photo.php") ||
+        lower.contains("/photo/") ||
+        lower.contains("/photo?") ||
+        lower.contains("/photos/")
+}
+
 /** Extracts an Instagram post/reel shortcode from a URL. */
 fun extractInstagramShortcode(url: String): String? =
     IG_SHORTCODE_REGEX.find(url)?.groupValues?.getOrNull(1)

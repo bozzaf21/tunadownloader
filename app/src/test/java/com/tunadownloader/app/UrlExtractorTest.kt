@@ -95,4 +95,13 @@ class UrlExtractorTest {
         )
         assertEquals("https://stream.example.com/hls/master.m3u8?t=1", picked)
     }
+
+    @Test
+    fun detectsFacebookPhotoUrlsWithoutMatchingVideos() {
+        assertTrue(isFacebookPhotoUrl("https://www.facebook.com/share/p/18kMUZ8ywW/"))
+        assertTrue(isFacebookPhotoUrl("https://www.facebook.com/photo?fbid=123"))
+        assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/share/r/abc123/"))
+        assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/share/v/abc123/"))
+        assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/reel/123456"))
+    }
 }
