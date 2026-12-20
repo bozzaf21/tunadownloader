@@ -319,25 +319,32 @@ class MediaFallback(private val context: Context) {
                     }
                 }
 
+                val preferImagesOnly = pageUrl.contains("facebook.com", ignoreCase = true) ||
+                    pageUrl.contains("fb.com", ignoreCase = true) ||
+                    pageUrl.contains("x.com", ignoreCase = true) ||
+                    pageUrl.contains("twitter.com", ignoreCase = true)
+
                 val jsExtract = """
                     (function() {
-                        var fvKey = Object.keys(window).find(function(k) { return k.indexOf('flashvars_') === 0 && window[k] && window[k].mediaDefinitions; });
-                        if (fvKey) {
-                            var defs = window[fvKey].mediaDefinitions.filter(function(d) { return d.videoUrl; });
-                            var directMp4 = defs.filter(function(d) { return d.format === 'mp4' && d.videoUrl.indexOf('get_media') === -1 && d.videoUrl.indexOf('.mp4') !== -1; });
-                            var hls = defs.filter(function(d) { return d.format === 'hls' || d.videoUrl.indexOf('.m3u8') !== -1; });
-                            var pick = directMp4.length ? directMp4[directMp4.length - 1] : (hls.length ? hls[hls.length - 1] : null);
-                            if (pick && pick.videoUrl) return JSON.stringify([pick.videoUrl]);
+                        if (!$preferImagesOnly) {
+                            var fvKey = Object.keys(window).find(function(k) { return k.indexOf('flashvars_') === 0 && window[k] && window[k].mediaDefinitions; });
+                            if (fvKey) {
+                                var defs = window[fvKey].mediaDefinitions.filter(function(d) { return d.videoUrl; });
+                                var directMp4 = defs.filter(function(d) { return d.format === 'mp4' && d.videoUrl.indexOf('get_media') === -1 && d.videoUrl.indexOf('.mp4') !== -1; });
+                                var hls = defs.filter(function(d) { return d.format === 'hls' || d.videoUrl.indexOf('.m3u8') !== -1; });
+                                var pick = directMp4.length ? directMp4[directMp4.length - 1] : (hls.length ? hls[hls.length - 1] : null);
+                                if (pick && pick.videoUrl) return JSON.stringify([pick.videoUrl]);
+                            }
+                            var v = document.querySelector('video source[src], video[src]');
+                            if (v && v.src && v.src.indexOf('blob:') !== 0) return JSON.stringify([v.src]);
+                            var ogV = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]');
+                            if (ogV && ogV.content) return JSON.stringify([ogV.content]);
+                            var html = document.documentElement.innerHTML.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
+                            var mp4 = html.match(/https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/i);
+                            if (mp4) return JSON.stringify([mp4[0]]);
+                            var m3u8 = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
+                            if (m3u8) return JSON.stringify([m3u8[0]]);
                         }
-                        var v = document.querySelector('video source[src], video[src]');
-                        if (v && v.src && v.src.indexOf('blob:') !== 0) return JSON.stringify([v.src]);
-                        var ogV = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]');
-                        if (ogV && ogV.content) return JSON.stringify([ogV.content]);
-                        var html = document.documentElement.innerHTML.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
-                        var mp4 = html.match(/https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/i);
-                        if (mp4) return JSON.stringify([mp4[0]]);
-                        var m3u8 = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
-                        if (m3u8) return JSON.stringify([m3u8[0]]);
 
                         var set = {};
                         document.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(function(img) {
@@ -390,6 +397,7 @@ class MediaFallback(private val context: Context) {
 
                                 val jsHasVideo = jsUrls.firstOrNull()?.let { isVideoStreamUrl(it) } == true
                                 val finalUrls = when {
+                                    preferImagesOnly -> jsUrls
                                     pageUrl.contains("pornhub.", ignoreCase = true) && jsHasVideo -> jsUrls
                                     sniffed != null -> listOf(sniffed)
                                     else -> jsUrls
