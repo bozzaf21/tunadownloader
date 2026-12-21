@@ -14,12 +14,27 @@
         android:inputType="textUri"
         android:minHeight="48dp" />
 
+    <CheckBox
+        android:id="@+id/cbPrivate"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="Lưu vào Kho riêng (ẩn khỏi Bộ sưu tập)" />
+
     <Button
         android:id="@+id/btnDownload"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="8dp"
         android:text="Tải xuống" />
+
+    <Button
+        android:id="@+id/btnVault"
+        style="?attr/materialButtonOutlinedStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Kho riêng (xem ảnh/video đã ẩn)" />
 
     <Button
         android:id="@+id/btnIgLogin"

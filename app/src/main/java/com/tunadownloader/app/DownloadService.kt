@@ -44,6 +44,7 @@ class DownloadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val url = intent?.getStringExtra(EXTRA_URL)
+        val isPrivate = intent?.getBooleanExtra(EXTRA_PRIVATE, false) ?: false
         if (url == null || !DownloadState.running.compareAndSet(false, true)) {
             if (!DownloadState.running.get()) stopSelf(startId)
             return START_NOT_STICKY
@@ -60,7 +61,7 @@ class DownloadService : Service() {
 
         scope.launch {
             try {
-                runDownload(url)
+                runDownload(url, isPrivate)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -80,19 +81,24 @@ class DownloadService : Service() {
         super.onDestroy()
     }
 
-    private suspend fun runDownload(url: String) {
+    private suspend fun runDownload(url: String, isPrivate: Boolean) {
         val igCookies = File(filesDir, "ig_cookies.txt")
         val fbCookies = File(filesDir, "fb_cookies.txt")
-        val downloadDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "SocialDownloader"
-        )
+        val downloadDir = if (isPrivate) {
+            File(filesDir, "private_media")
+        } else {
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "SocialDownloader"
+            )
+        }
+        val destLabel = if (isPrivate) "Kho riêng" else "Downloads/SocialDownloader"
         if (!downloadDir.exists()) downloadDir.mkdirs()
 
         if (isFacebookPhotoUrl(url)) {
             val fb = MediaFallback(applicationContext).download(url, downloadDir)
             if (fb.files.isNotEmpty()) {
-                finish(fb.note ?: "Đã tải xong ${fb.files.size} ảnh vào Downloads/SocialDownloader", done = true)
+                finish(fb.note ?: "Đã tải xong ${fb.files.size} ảnh vào $destLabel", done = true)
                 return
             }
         }
@@ -116,8 +122,8 @@ class DownloadService : Service() {
             YoutubeDL.getInstance().execute(request) { progress, eta, _ ->
                 if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải: ${progress.toInt()}% (còn ${eta}s)")
             }
-            scanDir(downloadDir)
-            finish("Tải xong! Đã lưu tại Downloads/SocialDownloader", done = true)
+            if (!isPrivate) scanDir(downloadDir)
+            finish("Tải xong! Đã lưu tại $destLabel", done = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -151,7 +157,7 @@ class DownloadService : Service() {
                         }
                         if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải video: ${progress.toInt()}% (còn ${eta}s)")
                     }
-                    scanDir(downloadDir)
+                    if (!isPrivate) scanDir(downloadDir)
                     true
                 } catch (ex: CancellationException) {
                     throw ex
@@ -165,7 +171,7 @@ class DownloadService : Service() {
                 hlsSuccess -> {
                     val rawFile = downloadDir.listFiles()?.firstOrNull { it.name.startsWith(outBase) }
                     val outFile = if (rawFile != null) stripFakePngToTs(rawFile) ?: rawFile else null
-                    if (outFile != null && outFile != rawFile) scanDir(downloadDir)
+                    if (!isPrivate && outFile != null && outFile != rawFile) scanDir(downloadDir)
                     val diag = outFile?.let { file ->
                         val hdr = ByteArray(12).also { buf -> runCatching { file.inputStream().use { s -> s.read(buf) } } }
                         val ext = detectMediaExtension(hdr, "")
@@ -176,7 +182,7 @@ class DownloadService : Service() {
                     finish("Tải video xong!$diag", done = true)
                 }
                 fallback.files.isNotEmpty() -> finish(
-                    fallback.note ?: "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader",
+                    fallback.note ?: "Đã tải xong ${fallback.files.size} file vào $destLabel",
                     done = true
                 )
                 else -> finish("Tải thất bại: ${hlsError ?: e.message}" + if (hlsTail.isNotEmpty()) "\n${hlsTail.joinToString("\n")}" else "")
@@ -274,6 +280,7 @@ class DownloadService : Service() {
 
     companion object {
         const val EXTRA_URL = "url"
+        const val EXTRA_PRIVATE = "private"
         private const val CHANNEL_ID = "downloads"
         private const val NOTIF_ID = 1001
         private const val NOTIF_DONE_ID = 1002

@@ -22,6 +22,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -48,7 +49,9 @@ import java.net.URL
 class MainActivity : AppCompatActivity() {
 
     private lateinit var etUrl: EditText
+    private lateinit var cbPrivate: CheckBox
     private lateinit var btnDownload: Button
+    private lateinit var btnVault: Button
     private lateinit var btnIgLogin: Button
     private lateinit var btnCopyLog: Button
     private lateinit var btnUpdate: Button
@@ -66,7 +69,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         etUrl = findViewById(R.id.etUrl)
+        cbPrivate = findViewById(R.id.cbPrivate)
         btnDownload = findViewById(R.id.btnDownload)
+        btnVault = findViewById(R.id.btnVault)
         btnIgLogin = findViewById(R.id.btnIgLogin)
         btnCopyLog = findViewById(R.id.btnCopyLog)
         btnUpdate = findViewById(R.id.btnUpdate)
@@ -143,6 +148,7 @@ class MainActivity : AppCompatActivity() {
 
         btnCopyLog.setOnClickListener { copyDebugLog() }
         btnUpdate.setOnClickListener { checkAndInstallUpdate() }
+        btnVault.setOnClickListener { startActivity(Intent(this, VaultActivity::class.java)) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -329,10 +335,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         progressBar.progress = 0
-        tvStatus.text = "Đang phân tích và tải (chạy nền)..."
+        val isPrivate = cbPrivate.isChecked
+        tvStatus.text = if (isPrivate) "Đang tải vào Kho riêng (chạy nền)..." else "Đang phân tích và tải (chạy nền)..."
         ContextCompat.startForegroundService(
             this,
-            Intent(this, DownloadService::class.java).putExtra(DownloadService.EXTRA_URL, url)
+            Intent(this, DownloadService::class.java)
+                .putExtra(DownloadService.EXTRA_URL, url)
+                .putExtra(DownloadService.EXTRA_PRIVATE, isPrivate)
         )
     }
 

@@ -456,7 +456,9 @@ class MediaFallback(private val context: Context) {
                     output.write(slice)
                     input.copyTo(output)
                 }
-                MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
+                if (!downloadDir.absolutePath.startsWith(context.filesDir.absolutePath)) {
+                    MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
+                }
                 outFile
             }
         }.getOrNull()
