@@ -94,10 +94,10 @@ class VaultActivity : AppCompatActivity() {
         for ((view, f) in tabs) {
             if (f == activeFilter) {
                 view.setBackgroundResource(R.drawable.bg_pill_primary)
-                view.setTextColor(ContextCompat.getColor(this, R.color.paper))
+                view.setTextColor(ContextCompat.getColor(this, R.color.white))
             } else {
                 view.background = null
-                view.setTextColor(ContextCompat.getColor(this, R.color.fog))
+                view.setTextColor(ContextCompat.getColor(this, R.color.ash))
             }
         }
     }

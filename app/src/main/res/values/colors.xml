@@ -1,24 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- xAI Design System Tokens (tokens (1).json) -->
-    <color name="jet_ink">#0A0A0A</color>
-    <color name="charcoal">#151515</color>
-    <color name="fog">#858585</color>
-    <color name="pewter">#9D9D9D</color>
-    <color name="steel">#545454</color>
-    <color name="dove">#D5D9E2</color>
-    <color name="cream">#F9F8F6</color>
+    <!-- Apple Design System Tokens (tokens (2).json) -->
+    <color name="obsidian">#000000</color>
+    <color name="graphite">#0E0E0E</color>
+    <color name="carbon">#1D1D1F</color>
+    <color name="steel">#333336</color>
+    <color name="slate">#6E6E73</color>
+    <color name="ash">#86868B</color>
+    <color name="porcelain">#F5F5F7</color>
+    <color name="white">#FFFFFF</color>
+    <color name="apple_blue">#0071E3</color>
+    <color name="electric_link">#2997FF</color>
+    <color name="cobalt_link">#0066CC</color>
+    <color name="copper_new">#B64400</color>
+    <color name="optical_yellow">#FFD500</color>
+
+    <!-- Hairline keylines & translucent fills -->
+    <color name="hairline_dark">#282828</color>
+    <color name="input_fill">#0AFFFFFF</color>
+    <color name="capsule_dark">#B8424245</color>
+
+    <!-- Legacy aliases used by VideoPlayerActivity & shared drawables -->
+    <color name="jet_ink">#000000</color>
+    <color name="charcoal">#1D1D1F</color>
     <color name="paper">#FFFFFF</color>
-    <color name="sand">#F2EDE5</color>
-    <color name="slate">#3B3B3B</color>
-
-    <!-- Terminal accents (code-block mocks only) -->
-    <color name="ember">#FF5F57</color>
-    <color name="sunbeam">#FFBD2E</color>
-    <color name="sprout">#28C840</color>
-
-    <!-- Terminal text -->
-    <color name="terminal_text">#E8E8E6</color>
-    <color name="terminal_muted">#9D9D9D</color>
-    <color name="terminal_border">#2A2A2A</color>
+    <color name="cream">#1D1D1F</color>
+    <color name="sand">#333336</color>
+    <color name="fog">#86868B</color>
+    <color name="dove">#282828</color>
+    <color name="terminal_text">#F5F5F7</color>
+    <color name="terminal_muted">#86868B</color>
+    <color name="terminal_border">#282828</color>
+    <color name="sunbeam">#FFD500</color>
 </resources>

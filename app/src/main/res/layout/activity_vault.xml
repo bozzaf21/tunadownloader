@@ -2,7 +2,7 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/paper"
+    android:background="@color/obsidian"
     android:fitsSystemWindows="true">
 
     <LinearLayout
@@ -10,7 +10,7 @@
         android:layout_height="match_parent"
         android:orientation="vertical">
 
-        <!-- Samsung Gallery-style header -->
+        <!-- Obsidian Hardware Gallery Header -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -44,24 +44,24 @@
                     android:layout_height="wrap_content"
                     android:background="@drawable/bg_pill_sand"
                     android:fontFamily="@font/geist_mono_regular"
-                    android:paddingStart="10dp"
-                    android:paddingTop="3dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="3dp"
+                    android:paddingStart="12dp"
+                    android:paddingTop="4dp"
+                    android:paddingEnd="12dp"
+                    android:paddingBottom="4dp"
                     android:text="0 tệp"
-                    android:textColor="@color/jet_ink"
+                    android:textColor="@color/porcelain"
                     android:textSize="11sp" />
             </LinearLayout>
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:fontFamily="@font/inter_regular"
-                android:letterSpacing="-0.025"
+                android:layout_marginTop="14dp"
+                android:fontFamily="@font/inter_medium"
+                android:letterSpacing="-0.02"
                 android:text="Kho riêng."
-                android:textColor="@color/jet_ink"
-                android:textSize="30sp" />
+                android:textColor="@color/porcelain"
+                android:textSize="32sp" />
 
             <TextView
                 android:layout_width="match_parent"
@@ -69,7 +69,7 @@
                 android:layout_marginTop="2dp"
                 android:fontFamily="@font/inter_regular"
                 android:text="Chạm để xem · Giữ lâu để chuyển hoặc xóa"
-                android:textColor="@color/fog"
+                android:textColor="@color/ash"
                 android:textSize="12sp" />
         </LinearLayout>
 
@@ -87,11 +87,11 @@
             android:lineSpacingMultiplier="1.45"
             android:padding="28dp"
             android:text="Kho riêng đang trống.\nHãy tích 'Lưu vào Kho riêng' trước khi tải."
-            android:textColor="@color/steel"
+            android:textColor="@color/ash"
             android:textSize="14sp"
             android:visibility="gone" />
 
-        <!-- 3-Column Tight Photo/Video Grid (Samsung Gallery) -->
+        <!-- 3-Column Tight Photo/Video Grid on Obsidian -->
         <GridView
             android:id="@+id/gridView"
             android:layout_width="match_parent"
@@ -106,7 +106,7 @@
             android:verticalSpacing="2dp" />
     </LinearLayout>
 
-    <!-- Floating Bottom Pill Filter Bar -->
+    <!-- Floating Graphite Pill Filter Bar -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -127,7 +127,7 @@
             android:paddingEnd="18dp"
             android:paddingBottom="8dp"
             android:text="Tất cả"
-            android:textColor="@color/paper"
+            android:textColor="@color/white"
             android:textSize="13sp" />
 
         <TextView
@@ -140,7 +140,7 @@
             android:paddingEnd="18dp"
             android:paddingBottom="8dp"
             android:text="Video"
-            android:textColor="@color/fog"
+            android:textColor="@color/ash"
             android:textSize="13sp" />
 
         <TextView
@@ -153,7 +153,7 @@
             android:paddingEnd="18dp"
             android:paddingBottom="8dp"
             android:text="Ảnh"
-            android:textColor="@color/fog"
+            android:textColor="@color/ash"
             android:textSize="13sp" />
     </LinearLayout>
 </FrameLayout>

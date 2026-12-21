@@ -3,7 +3,7 @@
     android:color="#33FFFFFF">
     <item android:id="@android:id/background">
         <shape android:shape="rectangle">
-            <solid android:color="@color/jet_ink" />
+            <solid android:color="@color/apple_blue" />
             <corners android:radius="999dp" />
         </shape>
     </item>
