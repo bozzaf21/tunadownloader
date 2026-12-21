@@ -163,12 +163,15 @@ class DownloadService : Service() {
 
             when {
                 hlsSuccess -> {
-                    val outFile = downloadDir.listFiles()?.firstOrNull { it.name.startsWith(outBase) }
+                    val rawFile = downloadDir.listFiles()?.firstOrNull { it.name.startsWith(outBase) }
+                    val outFile = if (rawFile != null) stripFakePngToTs(rawFile) ?: rawFile else null
+                    if (outFile != null && outFile != rawFile) scanDir(downloadDir)
                     val diag = outFile?.let { file ->
                         val hdr = ByteArray(12).also { buf -> runCatching { file.inputStream().use { s -> s.read(buf) } } }
                         val ext = detectMediaExtension(hdr, "")
                         val mb = file.length() / (1024 * 1024)
-                        " (${file.name}, ${mb}MB, format=${ext ?: "hex:" + hdr.take(4).joinToString("") { "%02x".format(it) }})"
+                        val note = if (outFile != rawFile) "đã gỡ header PNG giả -> " else ""
+                        " (${note}${file.name}, ${mb}MB, format=${ext ?: "hex:" + hdr.take(4).joinToString("") { "%02x".format(it) }})"
                     }.orEmpty()
                     finish("Tải video xong!$diag", done = true)
                 }
@@ -202,6 +205,46 @@ class DownloadService : Service() {
             .setAutoCancel(true)
             .build()
         notify(n, NOTIF_DONE_ID)
+    }
+
+    /**
+     * Streaming sites sometimes disguise MPEG-TS HLS segments with a fake PNG header.
+     * Strips the fake prefix up to the first valid MPEG-TS sync triplet (0x47 every 188 bytes).
+     */
+    private fun stripFakePngToTs(file: File): File? {
+        return runCatching {
+            val head = ByteArray(65_536)
+            val read = file.inputStream().use { it.read(head) }
+            if (read < 377) return null
+            val isPng = head[0] == 0x89.toByte() && head[1] == 0x50.toByte() &&
+                head[2] == 0x4E.toByte() && head[3] == 0x47.toByte()
+            if (!isPng) return null
+
+            val sync = 0x47.toByte()
+            var offset = -1
+            for (i in 4 until read - 376) {
+                if (head[i] == sync && head[i + 188] == sync && head[i + 376] == sync) {
+                    offset = i
+                    break
+                }
+            }
+            if (offset < 0) return null
+
+            val tsFile = File(file.parentFile, file.nameWithoutExtension + ".ts")
+            file.inputStream().buffered(256 * 1024).use { input ->
+                var skipped = 0L
+                while (skipped < offset) {
+                    val s = input.skip(offset - skipped)
+                    if (s <= 0) break
+                    skipped += s
+                }
+                tsFile.outputStream().buffered(256 * 1024).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            file.delete()
+            tsFile
+        }.getOrNull()
     }
 
     private fun scanDir(dir: File) {
