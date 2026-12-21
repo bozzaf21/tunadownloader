@@ -4,119 +4,236 @@
     android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000"
+    android:background="@color/jet_ink"
     android:keepScreenOn="true">
 
     <androidx.media3.ui.PlayerView
         android:id="@+id/playerView"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        app:bar_height="3dp"
+        app:buffered_color="#66FFFFFF"
+        app:played_color="@color/paper"
+        app:scrubber_color="@color/paper"
+        app:scrubber_dragged_size="14dp"
+        app:scrubber_enabled_size="10dp"
         app:show_buffering="when_playing"
+        app:touch_target_height="24dp"
+        app:unplayed_color="#33FFFFFF"
         app:use_controller="true" />
 
+    <!-- Modern Top Overlay with Gradient Scrim -->
     <LinearLayout
         android:id="@+id/topBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#66000000"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:padding="12dp">
+        android:background="@drawable/bg_scrim_top"
+        android:orientation="vertical"
+        android:paddingStart="14dp"
+        android:paddingTop="14dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="24dp">
 
-        <ImageButton
-            android:id="@+id/btnBack"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@android:drawable/ic_menu_revert"
-            app:tint="#FFFFFF" />
-
-        <TextView
-            android:id="@+id/tvTitle"
-            android:layout_width="0dp"
+        <!-- Row 1: Back, Title, Lock -->
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginHorizontal="8dp"
-            android:layout_weight="1"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <Button
-            android:id="@+id/btnSpeed"
-            style="@style/Widget.AppCompat.Button.Borderless"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:minWidth="48dp"
-            android:text="1.0x"
-            android:textColor="#FFFFFF" />
+            <ImageButton
+                android:id="@+id/btnBack"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@drawable/bg_player_circle"
+                android:contentDescription="Quay lại"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_arrow_back" />
 
-        <Button
-            android:id="@+id/btnResize"
-            style="@style/Widget.AppCompat.Button.Borderless"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:minWidth="48dp"
-            android:text="Vừa"
-            android:textColor="#FFFFFF" />
+            <TextView
+                android:id="@+id/tvTitle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_marginEnd="12dp"
+                android:layout_weight="1"
+                android:ellipsize="middle"
+                android:fontFamily="@font/inter_medium"
+                android:letterSpacing="-0.01"
+                android:maxLines="1"
+                android:shadowColor="#99000000"
+                android:shadowDx="0"
+                android:shadowDy="1"
+                android:shadowRadius="4"
+                android:textColor="@color/paper"
+                android:textSize="15sp" />
 
-        <Button
-            android:id="@+id/btnPip"
-            style="@style/Widget.AppCompat.Button.Borderless"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:minWidth="48dp"
-            android:text="PiP"
-            android:textColor="#FFFFFF" />
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btnLock"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:background="@drawable/bg_player_pill"
+                android:fontFamily="@font/inter_medium"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:stateListAnimator="@null"
+                android:text="Khóa"
+                android:textAllCaps="false"
+                android:textColor="@color/paper"
+                android:textSize="12sp" />
+        </LinearLayout>
 
-        <Button
-            android:id="@+id/btnRotate"
-            style="@style/Widget.AppCompat.Button.Borderless"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:minWidth="48dp"
-            android:text="Xoay"
-            android:textColor="#FFFFFF" />
+        <!-- Row 2: Compact Control Pills -->
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:fillViewport="true"
+            android:overScrollMode="never"
+            android:scrollbars="none">
 
-        <Button
-            android:id="@+id/btnLock"
-            style="@style/Widget.AppCompat.Button.Borderless"
-            android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:minWidth="48dp"
-            android:text="Khóa"
-            android:textColor="#FFFFFF" />
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="end|center_vertical"
+                android:orientation="horizontal">
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnSpeed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:background="@drawable/bg_player_pill"
+                    android:fontFamily="@font/geist_mono_regular"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:stateListAnimator="@null"
+                    android:text="1.0x"
+                    android:textAllCaps="false"
+                    android:textColor="@color/paper"
+                    android:textSize="12sp" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnResize"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_player_pill"
+                    android:fontFamily="@font/inter_medium"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:stateListAnimator="@null"
+                    android:text="Vừa"
+                    android:textAllCaps="false"
+                    android:textColor="@color/paper"
+                    android:textSize="12sp" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnPip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_player_pill"
+                    android:fontFamily="@font/geist_mono_regular"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:stateListAnimator="@null"
+                    android:text="PiP"
+                    android:textAllCaps="false"
+                    android:textColor="@color/paper"
+                    android:textSize="12sp" />
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnRotate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_player_pill"
+                    android:fontFamily="@font/inter_medium"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:stateListAnimator="@null"
+                    android:text="Xoay"
+                    android:textAllCaps="false"
+                    android:textColor="@color/paper"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </HorizontalScrollView>
     </LinearLayout>
 
+    <!-- Floating Hold-for-2x Speed Pill -->
+    <LinearLayout
+        android:id="@+id/tvSpeedHoldBadge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="24dp"
+        android:background="@drawable/bg_player_badge"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingTop="7dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="7dp"
+        android:visibility="gone">
+
+        <View
+            android:layout_width="6dp"
+            android:layout_height="6dp"
+            android:background="@drawable/dot_sunbeam" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:fontFamily="@font/geist_mono_regular"
+            android:text="2.0× tốc độ"
+            android:textColor="@color/paper"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Floating Unlock Pill (when locked) -->
     <androidx.appcompat.widget.AppCompatButton
         android:id="@+id/btnUnlock"
         android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
+        android:layout_height="40dp"
         android:layout_gravity="center_vertical|start"
         android:layout_marginStart="16dp"
-        android:background="@drawable/bg_pill_outline"
+        android:background="@drawable/bg_player_pill"
         android:fontFamily="@font/inter_medium"
-        android:minHeight="40dp"
+        android:minWidth="0dp"
+        android:minHeight="0dp"
         android:paddingStart="18dp"
         android:paddingEnd="18dp"
         android:stateListAnimator="@null"
         android:text="Mở khóa"
         android:textAllCaps="false"
-        android:textColor="@color/jet_ink"
+        android:textColor="@color/paper"
         android:textSize="13sp"
         android:visibility="gone" />
 
+    <!-- Floating Gesture Indicator (Brightness / Volume / Seek) -->
     <TextView
         android:id="@+id/tvGestureIndicator"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
-        android:background="@drawable/bg_terminal"
+        android:background="@drawable/bg_player_badge"
         android:fontFamily="@font/geist_mono_regular"
         android:paddingHorizontal="20dp"
-        android:paddingVertical="12dp"
+        android:paddingVertical="10dp"
         android:textColor="@color/paper"
-        android:textSize="16sp"
+        android:textSize="14sp"
         android:visibility="gone" />
 
 </FrameLayout>

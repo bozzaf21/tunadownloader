@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
@@ -38,6 +39,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private lateinit var topBar: LinearLayout
     private lateinit var tvTitle: TextView
     private lateinit var tvGestureIndicator: TextView
+    private lateinit var tvSpeedHoldBadge: View
     private lateinit var btnSpeed: Button
     private lateinit var btnResize: Button
     private lateinit var btnLock: Button
@@ -47,6 +49,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private lateinit var audioManager: AudioManager
 
     private var isLocked = false
+    private var isHoldSpeedActive = false
     private val speeds = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     private var speedIndex = 2
 
@@ -69,6 +72,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         topBar = findViewById(R.id.topBar)
         tvTitle = findViewById(R.id.tvTitle)
         tvGestureIndicator = findViewById(R.id.tvGestureIndicator)
+        tvSpeedHoldBadge = findViewById(R.id.tvSpeedHoldBadge)
         btnSpeed = findViewById(R.id.btnSpeed)
         btnResize = findViewById(R.id.btnResize)
         btnLock = findViewById(R.id.btnLock)
@@ -154,13 +158,26 @@ class VideoPlayerActivity : AppCompatActivity() {
                 return true
             }
 
+            override fun onLongPress(e: MotionEvent) {
+                if (isLocked || gestureMode != 0) return
+                val p = player ?: return
+                isHoldSpeedActive = true
+                p.playbackParameters = PlaybackParameters(2.0f)
+                playerView.hideController()
+                playerView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                tvSpeedHoldBadge.animate().cancel()
+                tvSpeedHoldBadge.alpha = 0f
+                tvSpeedHoldBadge.visibility = View.VISIBLE
+                tvSpeedHoldBadge.animate().alpha(1f).setDuration(120L).start()
+            }
+
             override fun onScroll(
                 e1: MotionEvent?,
                 e2: MotionEvent,
                 distanceX: Float,
                 distanceY: Float
             ): Boolean {
-                if (isLocked || e1 == null) return true
+                if (isLocked || isHoldSpeedActive || e1 == null) return true
                 val dx = e2.x - e1.x
                 val dy = e1.y - e2.y
 
@@ -209,6 +226,9 @@ class VideoPlayerActivity : AppCompatActivity() {
         playerView.setOnTouchListener { _, event ->
             gestureDetector.onTouchEvent(event)
             if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
+                if (isHoldSpeedActive) {
+                    restorePlaybackSpeed()
+                }
                 if (gestureMode == 3 && pendingSeekTarget >= 0L) {
                     player?.seekTo(pendingSeekTarget)
                     pendingSeekTarget = -1L
@@ -222,9 +242,22 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun restorePlaybackSpeed() {
+        if (!isHoldSpeedActive) return
+        isHoldSpeedActive = false
+        player?.playbackParameters = PlaybackParameters(speeds[speedIndex])
+        tvSpeedHoldBadge.animate().cancel()
+        tvSpeedHoldBadge.animate()
+            .alpha(0f)
+            .setDuration(150L)
+            .withEndAction { tvSpeedHoldBadge.visibility = View.GONE }
+            .start()
+    }
+
     private fun toggleLock(lock: Boolean) {
         isLocked = lock
         if (lock) {
+            restorePlaybackSpeed()
             playerView.useController = false
             topBar.visibility = View.GONE
             btnUnlock.visibility = View.VISIBLE
@@ -287,6 +320,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        restorePlaybackSpeed()
         if (!isInPictureInPictureMode) {
             player?.pause()
         }
