@@ -137,6 +137,7 @@ fun stripFakeHeadersFromTsStream(input: java.io.InputStream, output: java.io.Out
     val buf = ByteArray(256 * 1024)
     var filled = 0
     var pos = 0
+    var aligned = false
 
     while (true) {
         if (filled - pos < minSync) {
@@ -153,28 +154,37 @@ fun stripFakeHeadersFromTsStream(input: java.io.InputStream, output: java.io.Out
             }
         }
         if (filled - pos < minSync) {
-            // Flush any trailing complete 188-byte packets aligned to 0x47
-            while (pos + pkt <= filled && buf[pos] == sync) {
-                output.write(buf, pos, pkt)
-                pos += pkt
+            if (aligned) {
+                while (pos + pkt <= filled && buf[pos] == sync) {
+                    output.write(buf, pos, pkt)
+                    pos += pkt
+                }
             }
             break
         }
 
-        if (buf[pos] == sync && buf[pos + pkt] == sync && buf[pos + pkt * 2] == sync) {
-            output.write(buf, pos, pkt)
-            pos += pkt
-        } else {
-            // Hit a fake header between segments — scan forward to next valid TS sync triplet
-            var found = -1
-            val limit = filled - pkt * 2
-            for (i in (pos + 1) until limit) {
-                if (buf[i] == sync && buf[i + pkt] == sync && buf[i + pkt * 2] == sync) {
-                    found = i
-                    break
-                }
+        if (aligned) {
+            if (buf[pos] == sync) {
+                output.write(buf, pos, pkt)
+                pos += pkt
+                continue
             }
-            pos = if (found >= 0) found else (filled - minSync + 1)
+            aligned = false
+        }
+
+        var found = -1
+        val limit = filled - pkt * 2
+        for (i in pos until limit) {
+            if (buf[i] == sync && buf[i + pkt] == sync && buf[i + pkt * 2] == sync) {
+                found = i
+                break
+            }
+        }
+        if (found >= 0) {
+            pos = found
+            aligned = true
+        } else {
+            pos = filled - minSync + 1
         }
     }
 }
