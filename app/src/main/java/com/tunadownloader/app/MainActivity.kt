@@ -374,18 +374,10 @@ class MainActivity : AppCompatActivity() {
                     tvStatus.text = "Đang thử chế độ dự phòng (ảnh / trình duyệt)..."
                 }
                 val fallback = MediaFallback(applicationContext).download(url, downloadDir)
-                if (fallback.files.isNotEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        progressBar.progress = 100
-                        tvStatus.text = fallback.note
-                            ?: "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader"
-                        btnDownload.isEnabled = true
-                    }
-                    return@launch
-                }
 
+                var hlsError: String? = null
                 val hlsSuccess = fallback.streamUrl?.let { streamUrl ->
-                    runCatching {
+                    try {
                         val hlsReq = YoutubeDLRequest(streamUrl).apply {
                             addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.%(ext)s")
                             addOption("-f", "best[ext=mp4]/best")
@@ -410,15 +402,24 @@ class MainActivity : AppCompatActivity() {
                         }
                         scanDownloadDir(downloadDir)
                         true
-                    }.getOrDefault(false)
+                    } catch (ex: Exception) {
+                        hlsError = ex.message
+                        false
+                    }
                 } ?: false
 
                 withContext(Dispatchers.Main) {
-                    if (hlsSuccess) {
-                        progressBar.progress = 100
-                        tvStatus.text = "Tải video xong! Đã lưu tại Downloads/SocialDownloader"
-                    } else {
-                        tvStatus.text = "Tải thất bại: ${e.message}"
+                    when {
+                        hlsSuccess -> {
+                            progressBar.progress = 100
+                            tvStatus.text = "Tải video xong! Đã lưu tại Downloads/SocialDownloader"
+                        }
+                        fallback.files.isNotEmpty() -> {
+                            progressBar.progress = 100
+                            tvStatus.text = fallback.note
+                                ?: "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader"
+                        }
+                        else -> tvStatus.text = "Tải thất bại: ${hlsError ?: e.message}"
                     }
                     btnDownload.isEnabled = true
                 }
