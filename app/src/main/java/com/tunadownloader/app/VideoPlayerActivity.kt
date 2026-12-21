@@ -26,6 +26,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import java.io.File
@@ -80,6 +81,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         tvTitle.text = file.name
 
         player = ExoPlayer.Builder(this).build().apply {
+            setSeekParameters(SeekParameters.CLOSEST_SYNC)
             setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
             prepare()
             playWhenReady = true
@@ -129,6 +131,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         var startVolume = 0
         var startBrightness = 0.5f
         var startPosition = 0L
+        var pendingSeekTarget = -1L
 
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
@@ -194,10 +197,9 @@ class VideoPlayerActivity : AppCompatActivity() {
                     3 -> {
                         val p = player ?: return true
                         val seekDelta = (dx / playerView.width * 90_000L).toLong()
-                        val target = (startPosition + seekDelta).coerceIn(0L, p.duration.coerceAtLeast(0L))
-                        p.seekTo(target)
+                        pendingSeekTarget = (startPosition + seekDelta).coerceIn(0L, p.duration.coerceAtLeast(0L))
                         val sign = if (seekDelta >= 0) "+" else "-"
-                        showIndicator("${formatTime(target)} ($sign${abs(seekDelta) / 1000}s)")
+                        showIndicator("${formatTime(pendingSeekTarget)} ($sign${abs(seekDelta) / 1000}s)")
                     }
                 }
                 return true
@@ -207,6 +209,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         playerView.setOnTouchListener { _, event ->
             gestureDetector.onTouchEvent(event)
             if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
+                if (gestureMode == 3 && pendingSeekTarget >= 0L) {
+                    player?.seekTo(pendingSeekTarget)
+                    pendingSeekTarget = -1L
+                }
                 if (gestureMode != 0) {
                     gestureMode = 0
                     tvGestureIndicator.visibility = View.GONE
