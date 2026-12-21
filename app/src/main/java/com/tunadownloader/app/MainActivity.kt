@@ -163,9 +163,21 @@ class MainActivity : AppCompatActivity() {
             val url = extractUrl(sharedText) ?: return
             etUrl.setText(url)
             if (isInitialized) {
-                startDownload(url)
+                showDestinationPicker(url)
             }
         }
+    }
+
+    private fun showDestinationPicker(url: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Lưu vào đâu?")
+            .setItems(arrayOf("Bộ sưu tập (Downloads/SocialDownloader)", "Kho riêng (ẩn khỏi Bộ sưu tập)")) { _, which ->
+                val isPrivate = which == 1
+                cbPrivate.isChecked = isPrivate
+                startDownload(url, isPrivate)
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -329,13 +341,12 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun startDownload(url: String) {
+    private fun startDownload(url: String, isPrivate: Boolean = cbPrivate.isChecked) {
         if (DownloadState.running.get()) {
             tvStatus.text = "Đang có một tác vụ tải chạy nền, vui lòng đợi..."
             return
         }
         progressBar.progress = 0
-        val isPrivate = cbPrivate.isChecked
         tvStatus.text = if (isPrivate) "Đang tải vào Kho riêng (chạy nền)..." else "Đang phân tích và tải (chạy nền)..."
         ContextCompat.startForegroundService(
             this,
