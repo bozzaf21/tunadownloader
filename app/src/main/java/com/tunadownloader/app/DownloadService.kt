@@ -170,13 +170,24 @@ class DownloadService : Service() {
             when {
                 hlsSuccess -> {
                     val rawFile = downloadDir.listFiles()?.firstOrNull { it.name.startsWith(outBase) }
-                    val outFile = if (rawFile != null) stripFakePngToTs(rawFile) ?: rawFile else null
+                    val cleanTs = if (rawFile != null) stripFakePngToTs(rawFile) else null
+                    val outFile = when {
+                        cleanTs != null -> {
+                            report(100, "Đang đóng gói lại MP4 (faststart)...")
+                            remuxTsToMp4(cleanTs) ?: cleanTs
+                        }
+                        else -> rawFile
+                    }
                     if (!isPrivate && outFile != null && outFile != rawFile) scanDir(downloadDir)
                     val diag = outFile?.let { file ->
                         val hdr = ByteArray(12).also { buf -> runCatching { file.inputStream().use { s -> s.read(buf) } } }
                         val ext = detectMediaExtension(hdr, "")
                         val mb = file.length() / (1024 * 1024)
-                        val note = if (outFile != rawFile) "đã gỡ header PNG giả -> " else ""
+                        val note = when {
+                            cleanTs != null && outFile != cleanTs -> "đã gỡ PNG giả + remux MP4 -> "
+                            cleanTs != null -> "đã gỡ PNG giả (TS) -> "
+                            else -> ""
+                        }
                         " (${note}${file.name}, ${mb}MB, format=${ext ?: "hex:" + hdr.take(4).joinToString("") { "%02x".format(it) }})"
                     }.orEmpty()
                     finish("Tải video xong!$diag", done = true)
@@ -239,6 +250,32 @@ class DownloadService : Service() {
             }
             file.delete()
             tsFile
+        }.getOrNull()
+    }
+
+    /** Remuxes a clean MPEG-TS file into a faststart MP4 with a full seek index via bundled libffmpeg.so. */
+    private fun remuxTsToMp4(tsFile: File): File? {
+        val ffmpegBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        if (!ffmpegBin.exists()) return null
+        val mp4File = File(tsFile.parentFile, tsFile.nameWithoutExtension + ".mp4")
+        return runCatching {
+            val cmd = listOf(
+                ffmpegBin.absolutePath, "-y",
+                "-i", tsFile.absolutePath,
+                "-c", "copy",
+                "-bsf:a", "aac_adtstoasc",
+                "-movflags", "+faststart",
+                mp4File.absolutePath
+            )
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            proc.inputStream.bufferedReader().readText()
+            if (proc.waitFor() == 0 && mp4File.exists() && mp4File.length() > 0L) {
+                tsFile.delete()
+                mp4File
+            } else {
+                mp4File.delete()
+                null
+            }
         }.getOrNull()
     }
 
