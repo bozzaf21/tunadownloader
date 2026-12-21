@@ -9,6 +9,8 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
@@ -16,40 +18,51 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.ImageButton
-import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.annotation.OptIn
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.TimeBar
 import java.io.File
 import kotlin.math.abs
 
+@OptIn(UnstableApi::class)
 class VideoPlayerActivity : AppCompatActivity() {
 
     private lateinit var playerView: PlayerView
-    private lateinit var topBar: LinearLayout
+    private lateinit var controlsOverlay: View
     private lateinit var tvTitle: TextView
+    private lateinit var tvPosition: TextView
+    private lateinit var tvDuration: TextView
+    private lateinit var tvResizeLabel: TextView
+    private lateinit var tvSpeedLabel: TextView
     private lateinit var tvGestureIndicator: TextView
     private lateinit var tvSpeedHoldBadge: View
-    private lateinit var btnSpeed: Button
-    private lateinit var btnResize: Button
-    private lateinit var btnLock: Button
+    private lateinit var btnPlayPause: ImageButton
+    private lateinit var timeBar: DefaultTimeBar
     private lateinit var btnUnlock: Button
 
     private var player: ExoPlayer? = null
     private lateinit var audioManager: AudioManager
+    private val handler = Handler(Looper.getMainLooper())
 
     private var isLocked = false
+    private var isControlsVisible = true
     private var isHoldSpeedActive = false
+    private var isScrubbing = false
+
     private val speeds = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     private var speedIndex = 2
 
@@ -61,7 +74,17 @@ class VideoPlayerActivity : AppCompatActivity() {
     private val resizeLabels = arrayOf("Vừa", "Phóng", "Đầy")
     private var resizeIndex = 0
 
-    @OptIn(UnstableApi::class)
+    private val hideControlsRunnable = Runnable { setControlsVisible(false) }
+
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            updateProgress()
+            if (isControlsVisible && player != null) {
+                handler.postDelayed(this, 250L)
+            }
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,13 +92,16 @@ class VideoPlayerActivity : AppCompatActivity() {
         hideSystemUI()
 
         playerView = findViewById(R.id.playerView)
-        topBar = findViewById(R.id.topBar)
+        controlsOverlay = findViewById(R.id.controlsOverlay)
         tvTitle = findViewById(R.id.tvTitle)
+        tvPosition = findViewById(R.id.tvPosition)
+        tvDuration = findViewById(R.id.tvDuration)
+        tvResizeLabel = findViewById(R.id.tvResizeLabel)
+        tvSpeedLabel = findViewById(R.id.tvSpeedLabel)
         tvGestureIndicator = findViewById(R.id.tvGestureIndicator)
         tvSpeedHoldBadge = findViewById(R.id.tvSpeedHoldBadge)
-        btnSpeed = findViewById(R.id.btnSpeed)
-        btnResize = findViewById(R.id.btnResize)
-        btnLock = findViewById(R.id.btnLock)
+        btnPlayPause = findViewById(R.id.btnPlayPause)
+        timeBar = findViewById(R.id.timeBar)
         btnUnlock = findViewById(R.id.btnUnlock)
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -87,46 +113,164 @@ class VideoPlayerActivity : AppCompatActivity() {
         player = ExoPlayer.Builder(this).build().apply {
             setSeekParameters(SeekParameters.CLOSEST_SYNC)
             setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+            addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    updatePlayPauseIcon(isPlaying)
+                    if (isPlaying && isControlsVisible) {
+                        scheduleHideControls()
+                    } else if (!isPlaying) {
+                        handler.removeCallbacks(hideControlsRunnable)
+                    }
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    updateProgress()
+                }
+            })
             prepare()
             playWhenReady = true
         }
         playerView.player = player
 
-        playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
-            if (!isLocked) {
-                topBar.visibility = visibility
-            }
-        })
-
         findViewById<ImageButton>(R.id.btnBack).setOnClickListener { finish() }
+        findViewById<ImageButton>(R.id.btnPip).setOnClickListener { enterPipMode() }
+        findViewById<ImageButton>(R.id.btnMore).setOnClickListener { showSpeedDialog() }
 
-        btnSpeed.setOnClickListener {
-            speedIndex = (speedIndex + 1) % speeds.size
-            val spd = speeds[speedIndex]
-            player?.playbackParameters = PlaybackParameters(spd)
-            btnSpeed.text = "${spd}x"
+        btnPlayPause.setOnClickListener {
+            val p = player ?: return@setOnClickListener
+            if (p.isPlaying) p.pause() else p.play()
+            scheduleHideControls()
         }
 
-        btnResize.setOnClickListener {
-            resizeIndex = (resizeIndex + 1) % resizeModes.size
-            playerView.resizeMode = resizeModes[resizeIndex]
-            btnResize.text = resizeLabels[resizeIndex]
+        findViewById<ImageButton>(R.id.btnRew).setOnClickListener {
+            seekBy(-10_000L)
+            showIndicator("-10s", autoHide = true)
+            scheduleHideControls()
         }
 
-        findViewById<Button>(R.id.btnRotate).setOnClickListener {
+        findViewById<ImageButton>(R.id.btnFwd).setOnClickListener {
+            seekBy(10_000L)
+            showIndicator("+10s", autoHide = true)
+            scheduleHideControls()
+        }
+
+        findViewById<View>(R.id.btnLock).setOnClickListener { toggleLock(true) }
+        btnUnlock.setOnClickListener { toggleLock(false) }
+
+        findViewById<View>(R.id.btnRotate).setOnClickListener {
             requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
                 ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             } else {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
+            scheduleHideControls()
         }
 
-        findViewById<Button>(R.id.btnPip).setOnClickListener { enterPipMode() }
+        findViewById<View>(R.id.btnResize).setOnClickListener {
+            resizeIndex = (resizeIndex + 1) % resizeModes.size
+            playerView.resizeMode = resizeModes[resizeIndex]
+            tvResizeLabel.text = resizeLabels[resizeIndex]
+            scheduleHideControls()
+        }
 
-        btnLock.setOnClickListener { toggleLock(true) }
-        btnUnlock.setOnClickListener { toggleLock(false) }
+        findViewById<View>(R.id.btnSpeed).setOnClickListener {
+            showSpeedDialog()
+        }
+
+        timeBar.addListener(object : TimeBar.OnScrubListener {
+            override fun onScrubStart(timeBar: TimeBar, position: Long) {
+                isScrubbing = true
+                handler.removeCallbacks(hideControlsRunnable)
+                tvPosition.text = formatTime(position)
+            }
+
+            override fun onScrubMove(timeBar: TimeBar, position: Long) {
+                tvPosition.text = formatTime(position)
+            }
+
+            override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) {
+                isScrubbing = false
+                if (!canceled) {
+                    player?.seekTo(position)
+                }
+                scheduleHideControls()
+            }
+        })
 
         setupGestures()
+        handler.post(progressRunnable)
+        scheduleHideControls()
+    }
+
+    private fun showSpeedDialog() {
+        handler.removeCallbacks(hideControlsRunnable)
+        val labels = speeds.map { "${it}x" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Tốc độ phát")
+            .setSingleChoiceItems(labels, speedIndex) { dialog, which ->
+                speedIndex = which
+                val spd = speeds[speedIndex]
+                player?.playbackParameters = PlaybackParameters(spd)
+                tvSpeedLabel.text = if (spd == 1.0f) "Tốc độ" else "${spd}x"
+                dialog.dismiss()
+                scheduleHideControls()
+            }
+            .setOnCancelListener { scheduleHideControls() }
+            .show()
+    }
+
+    private fun seekBy(deltaMs: Long) {
+        val p = player ?: return
+        val newPos = (p.currentPosition + deltaMs).coerceIn(0L, p.duration.coerceAtLeast(0L))
+        p.seekTo(newPos)
+        updateProgress()
+    }
+
+    private fun updatePlayPauseIcon(isPlaying: Boolean) {
+        btnPlayPause.setImageResource(
+            if (isPlaying) R.drawable.ic_player_pause else R.drawable.ic_player_play
+        )
+    }
+
+    private fun updateProgress() {
+        val p = player ?: return
+        val duration = p.duration.coerceAtLeast(0L)
+        val position = p.currentPosition.coerceAtLeast(0L)
+        tvDuration.text = formatTime(duration)
+        if (!isScrubbing) {
+            tvPosition.text = formatTime(position)
+            timeBar.setPosition(position)
+        }
+        timeBar.setDuration(duration)
+        timeBar.setBufferedPosition(p.bufferedPosition.coerceAtLeast(0L))
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        if (isLocked && visible) return
+        isControlsVisible = visible
+        controlsOverlay.animate().cancel()
+        if (visible) {
+            controlsOverlay.visibility = View.VISIBLE
+            controlsOverlay.animate().alpha(1f).setDuration(150L).start()
+            handler.removeCallbacks(progressRunnable)
+            handler.post(progressRunnable)
+            scheduleHideControls()
+        } else {
+            handler.removeCallbacks(hideControlsRunnable)
+            handler.removeCallbacks(progressRunnable)
+            controlsOverlay.animate()
+                .alpha(0f)
+                .setDuration(180L)
+                .withEndAction { controlsOverlay.visibility = View.GONE }
+                .start()
+        }
+    }
+
+    private fun scheduleHideControls() {
+        handler.removeCallbacks(hideControlsRunnable)
+        if (player?.isPlaying == true && !isScrubbing && !isLocked) {
+            handler.postDelayed(hideControlsRunnable, 3500L)
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -140,11 +284,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (isLocked) return true
-                val p = player ?: return true
                 val isRight = e.x > playerView.width / 2f
-                val delta = if (isRight) 10_000L else -10_000L
-                val newPos = (p.currentPosition + delta).coerceIn(0L, p.duration.coerceAtLeast(0L))
-                p.seekTo(newPos)
+                seekBy(if (isRight) 10_000L else -10_000L)
                 showIndicator(if (isRight) "+10s" else "-10s", autoHide = true)
                 return true
             }
@@ -153,7 +294,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 if (isLocked) {
                     btnUnlock.visibility = if (btnUnlock.visibility == View.VISIBLE) View.GONE else View.VISIBLE
                 } else {
-                    if (playerView.isControllerFullyVisible) playerView.hideController() else playerView.showController()
+                    setControlsVisible(!isControlsVisible)
                 }
                 return true
             }
@@ -163,7 +304,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 val p = player ?: return
                 isHoldSpeedActive = true
                 p.playbackParameters = PlaybackParameters(2.0f)
-                playerView.hideController()
+                setControlsVisible(false)
                 playerView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 tvSpeedHoldBadge.animate().cancel()
                 tvSpeedHoldBadge.alpha = 0f
@@ -258,14 +399,11 @@ class VideoPlayerActivity : AppCompatActivity() {
         isLocked = lock
         if (lock) {
             restorePlaybackSpeed()
-            playerView.useController = false
-            topBar.visibility = View.GONE
+            setControlsVisible(false)
             btnUnlock.visibility = View.VISIBLE
         } else {
-            playerView.useController = true
-            playerView.showController()
-            topBar.visibility = View.VISIBLE
             btnUnlock.visibility = View.GONE
+            setControlsVisible(true)
         }
     }
 
@@ -281,11 +419,10 @@ class VideoPlayerActivity : AppCompatActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
-            playerView.useController = false
-            topBar.visibility = View.GONE
+            setControlsVisible(false)
             btnUnlock.visibility = View.GONE
-        } else {
-            playerView.useController = !isLocked
+        } else if (!isLocked) {
+            setControlsVisible(true)
         }
     }
 
@@ -321,6 +458,8 @@ class VideoPlayerActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         restorePlaybackSpeed()
+        handler.removeCallbacks(progressRunnable)
+        handler.removeCallbacks(hideControlsRunnable)
         if (!isInPictureInPictureMode) {
             player?.pause()
         }
@@ -328,6 +467,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        handler.removeCallbacksAndMessages(null)
         player?.release()
         player = null
     }
