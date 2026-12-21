@@ -77,5 +77,9 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdlVersion")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:$ytdlVersion")
 
+    val media3Version = "1.4.1"
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-ui:$media3Version")
+
     testImplementation("junit:junit:4.13.2")
 }

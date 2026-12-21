@@ -1,6 +1,7 @@
 package com.tunadownloader.app
 
 import android.app.Dialog
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.MediaScannerConnection
@@ -94,6 +95,10 @@ class VaultActivity : AppCompatActivity() {
         file.extension.lowercase() in setOf("mp4", "ts", "mkv", "webm", "mov")
 
     private fun openViewer(file: File) {
+        if (isVideoFile(file)) {
+            startActivity(Intent(this, VideoPlayerActivity::class.java).putExtra("VIDEO_PATH", file.absolutePath))
+            return
+        }
         val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

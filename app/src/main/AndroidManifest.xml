@@ -39,6 +39,13 @@
             android:name=".VaultActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".VideoPlayerActivity"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
+            android:exported="false"
+            android:supportsPictureInPicture="true"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
+
         <service
             android:name=".DownloadService"
             android:exported="false"
