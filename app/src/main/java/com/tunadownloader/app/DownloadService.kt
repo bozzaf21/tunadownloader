@@ -1,0 +1,232 @@
+package com.tunadownloader.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.MediaScannerConnection
+import android.os.Build
+import android.os.Environment
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.lifecycle.MutableLiveData
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Shared download state observed by MainActivity; survives the activity being closed. */
+object DownloadState {
+    val progress = MutableLiveData(0)
+    val status = MutableLiveData<String?>(null)
+    val busy = MutableLiveData(false)
+    val running = AtomicBoolean(false)
+}
+
+/** Foreground service so downloads keep running when the app is closed or in the background. */
+class DownloadService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var lastNotifiedPct = -1
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val url = intent?.getStringExtra(EXTRA_URL)
+        if (url == null || !DownloadState.running.compareAndSet(false, true)) {
+            if (!DownloadState.running.get()) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        createChannel()
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification("Đang chuẩn bị tải...", 0, true), type)
+        DownloadState.busy.postValue(true)
+
+        scope.launch {
+            try {
+                runDownload(url)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                finish("Tải thất bại: ${e.message}")
+            } finally {
+                DownloadState.running.set(false)
+                DownloadState.busy.postValue(false)
+                ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private suspend fun runDownload(url: String) {
+        val igCookies = File(filesDir, "ig_cookies.txt")
+        val fbCookies = File(filesDir, "fb_cookies.txt")
+        val downloadDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "SocialDownloader"
+        )
+        if (!downloadDir.exists()) downloadDir.mkdirs()
+
+        if (isFacebookPhotoUrl(url)) {
+            val fb = MediaFallback(applicationContext).download(url, downloadDir)
+            if (fb.files.isNotEmpty()) {
+                finish(fb.note ?: "Đã tải xong ${fb.files.size} ảnh vào Downloads/SocialDownloader", done = true)
+                return
+            }
+        }
+
+        try {
+            val request = YoutubeDLRequest(url).apply {
+                addOption("-o", "${downloadDir.absolutePath}/%(title).80s.%(ext)s")
+                addOption("-f", "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc][ext=mp4]/best[ext=mp4]/best")
+                addOption("-N", "8")
+                addOption("--merge-output-format", "mp4")
+                addOption("--remux-video", "mp4")
+                addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
+                addOption("--downloader", "http,https:libaria2c.so")
+                addOption("--downloader-args", "aria2c:-x 16 -s 16 -k 1M --file-allocation=none")
+                if (url.contains("instagram.com", ignoreCase = true) && igCookies.exists()) {
+                    addOption("--cookies", igCookies.absolutePath)
+                } else if (url.contains("facebook.com", ignoreCase = true) && fbCookies.exists()) {
+                    addOption("--cookies", fbCookies.absolutePath)
+                }
+            }
+            YoutubeDL.getInstance().execute(request) { progress, eta, _ ->
+                if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải: ${progress.toInt()}% (còn ${eta}s)")
+            }
+            scanDir(downloadDir)
+            finish("Tải xong! Đã lưu tại Downloads/SocialDownloader", done = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            report(0, "Đang thử chế độ dự phòng (video / ảnh)...")
+            val fallback = MediaFallback(applicationContext).download(url, downloadDir)
+
+            var hlsError: String? = null
+            val hlsSuccess = fallback.streamUrl?.let { streamUrl ->
+                try {
+                    val hlsReq = YoutubeDLRequest(streamUrl).apply {
+                        addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.%(ext)s")
+                        addOption("-f", "best[ext=mp4]/best")
+                        addOption("--merge-output-format", "mp4")
+                        addOption("--remux-video", "mp4")
+                        addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
+                        addOption("-N", "8")
+                        addOption("--referer", url)
+                        addOption("--user-agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36")
+                        if (!fallback.cookieHeader.isNullOrBlank()) {
+                            addOption("--add-header", "Cookie:${fallback.cookieHeader}")
+                        }
+                    }
+                    YoutubeDL.getInstance().execute(hlsReq) { progress, eta, _ ->
+                        if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải video: ${progress.toInt()}% (còn ${eta}s)")
+                    }
+                    scanDir(downloadDir)
+                    true
+                } catch (ex: CancellationException) {
+                    throw ex
+                } catch (ex: Exception) {
+                    hlsError = ex.message
+                    false
+                }
+            } ?: false
+
+            when {
+                hlsSuccess -> finish("Tải video xong! Đã lưu tại Downloads/SocialDownloader", done = true)
+                fallback.files.isNotEmpty() -> finish(
+                    fallback.note ?: "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader",
+                    done = true
+                )
+                else -> finish("Tải thất bại: ${hlsError ?: e.message}")
+            }
+        }
+    }
+
+    private fun report(pct: Int, text: String) {
+        DownloadState.progress.postValue(pct)
+        DownloadState.status.postValue(text)
+        if (pct != lastNotifiedPct) {
+            lastNotifiedPct = pct
+            notify(buildNotification(text, pct, false))
+        }
+    }
+
+    private fun finish(text: String, done: Boolean = false) {
+        if (done) DownloadState.progress.postValue(100)
+        DownloadState.status.postValue(text)
+        val n = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(if (done) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
+            .setContentTitle("TunaDownloader")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(openAppIntent())
+            .setAutoCancel(true)
+            .build()
+        notify(n, NOTIF_DONE_ID)
+    }
+
+    private fun scanDir(dir: File) {
+        dir.listFiles()?.forEach {
+            MediaScannerConnection.scanFile(applicationContext, arrayOf(it.absolutePath), null, null)
+        }
+    }
+
+    private fun notify(n: Notification, id: Int = NOTIF_ID) {
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(id, n)
+    }
+
+    private fun buildNotification(text: String, pct: Int, indeterminate: Boolean): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("TunaDownloader")
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, pct, indeterminate)
+            .setContentIntent(openAppIntent())
+            .build()
+
+    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
+        this, 0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Tải xuống", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+    }
+
+    companion object {
+        const val EXTRA_URL = "url"
+        private const val CHANNEL_ID = "downloads"
+        private const val NOTIF_ID = 1001
+        private const val NOTIF_DONE_ID = 1002
+    }
+}

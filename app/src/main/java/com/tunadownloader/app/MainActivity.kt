@@ -74,6 +74,11 @@ class MainActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvStatus)
 
         requestLegacyStorageIfNeeded()
+        requestNotificationPermissionIfNeeded()
+
+        DownloadState.progress.observe(this) { progressBar.progress = it }
+        DownloadState.status.observe(this) { if (it != null) tvStatus.text = it }
+        DownloadState.busy.observe(this) { btnDownload.isEnabled = it != true }
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -153,6 +158,15 @@ class MainActivity : AppCompatActivity() {
             etUrl.setText(url)
             if (isInitialized) {
                 startDownload(url)
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val perm = Manifest.permission.POST_NOTIFICATIONS
+            if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(perm), 1002)
             }
         }
     }
@@ -310,121 +324,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDownload(url: String) {
-        btnDownload.isEnabled = false
-        progressBar.progress = 0
-        tvStatus.text = "Đang phân tích và tải..."
-
-        lifecycleScope.launch(Dispatchers.IO) {
-            val downloadDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "SocialDownloader"
-            )
-            if (!downloadDir.exists()) downloadDir.mkdirs()
-
-            if (isFacebookPhotoUrl(url)) {
-                val fbFallback = MediaFallback(applicationContext).download(url, downloadDir)
-                if (fbFallback.files.isNotEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        progressBar.progress = 100
-                        tvStatus.text = fbFallback.note
-                            ?: "Đã tải xong ${fbFallback.files.size} ảnh vào Downloads/SocialDownloader"
-                        btnDownload.isEnabled = true
-                    }
-                    return@launch
-                }
-            }
-
-            try {
-                val request = YoutubeDLRequest(url).apply {
-                    addOption("-o", "${downloadDir.absolutePath}/%(title).80s.%(ext)s")
-                    addOption("-f", "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc][ext=mp4]/best[ext=mp4]/best")
-                    addOption("-N", "8")
-                    addOption("--merge-output-format", "mp4")
-                    addOption("--remux-video", "mp4")
-                    addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
-                    addOption("--downloader", "http,https:libaria2c.so")
-                    addOption("--downloader-args", "aria2c:-x 16 -s 16 -k 1M --file-allocation=none")
-                    if (url.contains("instagram.com", ignoreCase = true) && igCookiesFile.exists()) {
-                        addOption("--cookies", igCookiesFile.absolutePath)
-                    } else if (url.contains("facebook.com", ignoreCase = true) && fbCookiesFile.exists()) {
-                        addOption("--cookies", fbCookiesFile.absolutePath)
-                    }
-                }
-
-                YoutubeDL.getInstance().execute(request) { progress, etaInSeconds, _ ->
-                    runOnUiThread {
-                        if (progress >= 0f) {
-                            val pct = progress.toInt().coerceIn(0, 100)
-                            progressBar.progress = pct
-                            tvStatus.text = "Đang tải: $pct% (còn ${etaInSeconds}s)"
-                        }
-                    }
-                }
-
-                // shortcut: rescans all files in SocialDownloader instead of tracking the new file path
-                scanDownloadDir(downloadDir)
-
-                withContext(Dispatchers.Main) {
-                    progressBar.progress = 100
-                    tvStatus.text = "Tải xong! Đã lưu tại Downloads/SocialDownloader"
-                    btnDownload.isEnabled = true
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    tvStatus.text = "Đang thử chế độ dự phòng (ảnh / trình duyệt)..."
-                }
-                val fallback = MediaFallback(applicationContext).download(url, downloadDir)
-
-                var hlsError: String? = null
-                val hlsSuccess = fallback.streamUrl?.let { streamUrl ->
-                    try {
-                        val hlsReq = YoutubeDLRequest(streamUrl).apply {
-                            addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.%(ext)s")
-                            addOption("-f", "best[ext=mp4]/best")
-                            addOption("--merge-output-format", "mp4")
-                            addOption("--remux-video", "mp4")
-                            addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
-                            addOption("-N", "8")
-                            addOption("--referer", url)
-                            addOption("--user-agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36")
-                            if (!fallback.cookieHeader.isNullOrBlank()) {
-                                addOption("--add-header", "Cookie:${fallback.cookieHeader}")
-                            }
-                        }
-                        YoutubeDL.getInstance().execute(hlsReq) { progress, etaInSeconds, _ ->
-                            runOnUiThread {
-                                if (progress >= 0f) {
-                                    val pct = progress.toInt().coerceIn(0, 100)
-                                    progressBar.progress = pct
-                                    tvStatus.text = "Đang tải video: $pct% (còn ${etaInSeconds}s)"
-                                }
-                            }
-                        }
-                        scanDownloadDir(downloadDir)
-                        true
-                    } catch (ex: Exception) {
-                        hlsError = ex.message
-                        false
-                    }
-                } ?: false
-
-                withContext(Dispatchers.Main) {
-                    when {
-                        hlsSuccess -> {
-                            progressBar.progress = 100
-                            tvStatus.text = "Tải video xong! Đã lưu tại Downloads/SocialDownloader"
-                        }
-                        fallback.files.isNotEmpty() -> {
-                            progressBar.progress = 100
-                            tvStatus.text = fallback.note
-                                ?: "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader"
-                        }
-                        else -> tvStatus.text = "Tải thất bại: ${hlsError ?: e.message}"
-                    }
-                    btnDownload.isEnabled = true
-                }
-            }
+        if (DownloadState.running.get()) {
+            tvStatus.text = "Đang có một tác vụ tải chạy nền, vui lòng đợi..."
+            return
         }
+        progressBar.progress = 0
+        tvStatus.text = "Đang phân tích và tải (chạy nền)..."
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, DownloadService::class.java).putExtra(DownloadService.EXTRA_URL, url)
+        )
     }
 
     private fun copyDebugLog() {
@@ -529,14 +438,4 @@ class MainActivity : AppCompatActivity() {
         startActivity(intent)
     }
 
-    private fun scanDownloadDir(downloadDir: File) {
-        downloadDir.listFiles()?.forEach { file ->
-            MediaScannerConnection.scanFile(
-                applicationContext,
-                arrayOf(file.absolutePath),
-                null,
-                null
-            )
-        }
-    }
 }
