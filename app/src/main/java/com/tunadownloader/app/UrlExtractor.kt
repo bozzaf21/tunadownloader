@@ -125,6 +125,60 @@ fun selectBestVideoStreamUrl(urls: List<String>): String? {
     return valid.last()
 }
 
+/**
+ * Copies valid 188-byte MPEG-TS packets from [input] to [output], skipping any fake
+ * image headers (e.g. PNG/JPG prepended to each HLS segment) by resyncing on 3
+ * consecutive 0x47 sync bytes spaced 188 bytes apart.
+ */
+fun stripFakeHeadersFromTsStream(input: java.io.InputStream, output: java.io.OutputStream) {
+    val pkt = 188
+    val minSync = pkt * 2 + 1 // need i, i+188, i+376
+    val sync = 0x47.toByte()
+    val buf = ByteArray(256 * 1024)
+    var filled = 0
+    var pos = 0
+
+    while (true) {
+        if (filled - pos < minSync) {
+            val remaining = filled - pos
+            if (remaining > 0 && pos > 0) {
+                System.arraycopy(buf, pos, buf, 0, remaining)
+            }
+            filled = remaining
+            pos = 0
+            while (filled < buf.size) {
+                val n = input.read(buf, filled, buf.size - filled)
+                if (n <= 0) break
+                filled += n
+            }
+        }
+        if (filled - pos < minSync) {
+            // Flush any trailing complete 188-byte packets aligned to 0x47
+            while (pos + pkt <= filled && buf[pos] == sync) {
+                output.write(buf, pos, pkt)
+                pos += pkt
+            }
+            break
+        }
+
+        if (buf[pos] == sync && buf[pos + pkt] == sync && buf[pos + pkt * 2] == sync) {
+            output.write(buf, pos, pkt)
+            pos += pkt
+        } else {
+            // Hit a fake header between segments — scan forward to next valid TS sync triplet
+            var found = -1
+            val limit = filled - pkt * 2
+            for (i in (pos + 1) until limit) {
+                if (buf[i] == sync && buf[i + pkt] == sync && buf[i + pkt * 2] == sync) {
+                    found = i
+                    break
+                }
+            }
+            pos = if (found >= 0) found else (filled - minSync + 1)
+        }
+    }
+}
+
 /** Detects real image/video extension from magic bytes or Content-Type; returns null for HTML/unknown data. */
 fun detectMediaExtension(header: ByteArray, contentType: String): String? {
     if (header.size >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) {

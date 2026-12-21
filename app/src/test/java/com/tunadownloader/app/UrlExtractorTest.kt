@@ -104,4 +104,29 @@ class UrlExtractorTest {
         assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/share/v/abc123/"))
         assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/reel/123456"))
     }
+
+    @Test
+    fun stripsFakePngHeadersAcrossMultipleTsSegments() {
+        fun makeTsSegment(count: Int, fill: Byte): ByteArray {
+            val seg = ByteArray(count * 188)
+            for (i in 0 until count) {
+                seg[i * 188] = 0x47.toByte()
+                seg[i * 188 + 1] = fill
+            }
+            return seg
+        }
+        val fakePngWithDecoy = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val seg1 = makeTsSegment(3, 1)
+        val seg2 = makeTsSegment(3, 2)
+        val combined = fakePngWithDecoy + seg1 + fakePngWithDecoy + seg2
+
+        val out = java.io.ByteArrayOutputStream()
+        stripFakeHeadersFromTsStream(combined.inputStream(), out)
+        val cleaned = out.toByteArray()
+
+        assertEquals(seg1.size + seg2.size, cleaned.size)
+        assertEquals(0x47.toByte(), cleaned[0])
+        assertEquals(1.toByte(), cleaned[1])
+        assertEquals(2.toByte(), cleaned[seg1.size + 1])
+    }
 }

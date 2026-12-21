@@ -208,39 +208,28 @@ class DownloadService : Service() {
     }
 
     /**
-     * Streaming sites sometimes disguise MPEG-TS HLS segments with a fake PNG header.
-     * Strips the fake prefix up to the first valid MPEG-TS sync triplet (0x47 every 188 bytes).
+     * Streaming sites sometimes disguise MPEG-TS HLS segments with a fake PNG/JPG header
+     * on every segment. Strips all fake headers across the entire file into a clean .ts file.
      */
     private fun stripFakePngToTs(file: File): File? {
         return runCatching {
-            val head = ByteArray(65_536)
+            val head = ByteArray(16)
             val read = file.inputStream().use { it.read(head) }
-            if (read < 377) return null
+            if (read < 4) return null
             val isPng = head[0] == 0x89.toByte() && head[1] == 0x50.toByte() &&
                 head[2] == 0x4E.toByte() && head[3] == 0x47.toByte()
-            if (!isPng) return null
-
-            val sync = 0x47.toByte()
-            var offset = -1
-            for (i in 4 until read - 376) {
-                if (head[i] == sync && head[i + 188] == sync && head[i + 376] == sync) {
-                    offset = i
-                    break
-                }
-            }
-            if (offset < 0) return null
+            val isJpg = head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte()
+            if (!isPng && !isJpg) return null
 
             val tsFile = File(file.parentFile, file.nameWithoutExtension + ".ts")
             file.inputStream().buffered(256 * 1024).use { input ->
-                var skipped = 0L
-                while (skipped < offset) {
-                    val s = input.skip(offset - skipped)
-                    if (s <= 0) break
-                    skipped += s
-                }
                 tsFile.outputStream().buffered(256 * 1024).use { output ->
-                    input.copyTo(output)
+                    stripFakeHeadersFromTsStream(input, output)
                 }
+            }
+            if (tsFile.length() == 0L) {
+                tsFile.delete()
+                return null
             }
             file.delete()
             tsFile
