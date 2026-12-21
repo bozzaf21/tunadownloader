@@ -1,6 +1,8 @@
 package com.tunadownloader.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -25,6 +27,22 @@ class UrlExtractorTest {
     }
 
     @Test
+    fun normalizesAndUnescapesMediaUrls() {
+        assertEquals(
+            "https://cdn.example.com/v/1.m3u8?a=1&b=2",
+            normalizeMediaUrl("""https:\/\/cdn.example.com\/v\/1.m3u8?a\u003d1\u0026b=2""")
+        )
+        assertNull(normalizeMediaUrl("blob:https://example.com/abc-123"))
+        assertNull(normalizeMediaUrl("data:video/mp4;base64,AAAA"))
+    }
+
+    @Test
+    fun extractsOriginFromUrl() {
+        assertEquals("https://example.com", originFromUrl("https://example.com/watch?v=1"))
+        assertEquals("http://localhost:8080", originFromUrl("http://localhost:8080/video"))
+    }
+
+    @Test
     fun convertsCookieHeaderToNetscapeFormat() {
         val netscape = cookiesToNetscape("sessionid=abc123; csrftoken=xyz")
         assertTrue(netscape.contains(".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tabc123"))
@@ -45,14 +63,42 @@ class UrlExtractorTest {
     }
 
     @Test
-    fun detectsMediaExtensionFromMagicBytesAndRejectsHtml() {
+    fun extractsJsonLdVideoObjectContentUrl() {
+        val html = """
+            <html><head>
+            <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"VideoObject","contentUrl":"https:\/\/cdn.example.com\/movie.mp4?t=1\u0026q=hd"}
+            </script>
+            </head></html>
+        """.trimIndent()
+        val urls = extractJsonLdMediaUrls(html)
+        assertEquals(listOf("https://cdn.example.com/movie.mp4?t=1&q=hd"), urls)
+        assertEquals(listOf("https://cdn.example.com/movie.mp4?t=1&q=hd"), extractAllMediaUrlsFromHtml(html))
+    }
+
+    @Test
+    fun detectsMediaExtensionFromMagicBytesAndRejectsHtmlOrJson() {
         val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val webp = "RIFF\u0000\u0000\u0000\u0000WEBP".toByteArray(Charsets.ISO_8859_1)
         val mp4 = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        val webm = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0x01, 0x00, 0x00, 0x00)
+        val ts = ByteArray(189).apply {
+            this[0] = 0x47
+            this[188] = 0x47
+        }
         val html = "<!DOCTYPE html>".toByteArray()
+        val json = """{"error":"forbidden"}""".toByteArray()
 
         assertEquals("jpg", detectMediaExtension(jpeg, "application/octet-stream"))
+        assertEquals("png", detectMediaExtension(png, "application/octet-stream"))
+        assertEquals("webp", detectMediaExtension(webp, "application/octet-stream"))
         assertEquals("mp4", detectMediaExtension(mp4, "application/octet-stream"))
+        assertEquals("webm", detectMediaExtension(webm, "application/octet-stream"))
+        assertEquals("ts", detectMediaExtension(ts, "application/octet-stream"))
         assertNull(detectMediaExtension(html, "text/html"))
+        assertNull(detectMediaExtension(json, "application/json"))
+        assertNull(detectMediaExtension(json, "application/octet-stream"))
     }
 
     @Test
@@ -75,13 +121,50 @@ class UrlExtractorTest {
     }
 
     @Test
-    fun identifiesVideoStreamUrlsAndIgnoresAdsOrImages() {
+    fun identifiesVideoStreamUrlsAndFiltersAdsAndTrackers() {
         assertTrue(isVideoStreamUrl("https://cdn.example.com/hls/master.m3u8?token=abc"))
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/dash/stream.mpd"))
         assertTrue(isVideoStreamUrl("https://cdn.example.com/video/1080p.mp4"))
-        assertEquals(false, isVideoStreamUrl("https://cdn.example.com/thumb.jpg"))
-        assertEquals(false, isVideoStreamUrl("https://doubleclick.net/ads/promo.mp4"))
-        assertEquals(false, isVideoStreamUrl("https://cdn.exoclick.com/banner/video.mp4"))
-        assertEquals(false, isVideoStreamUrl("https://cdn.example.com/preview/clip.mp4"))
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/video/clip.webm"))
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/video/clip.mov"))
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/video/seg.m4s"))
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/video/seg.ts"))
+        assertTrue(isVideoStreamUrl("https://cdn.example.com/stream", "application/vnd.apple.mpegurl"))
+
+        assertFalse(isVideoStreamUrl("https://cdn.example.com/thumb.jpg"))
+        assertFalse(isVideoStreamUrl("https://doubleclick.net/ads/promo.mp4"))
+        assertFalse(isVideoStreamUrl("https://cdn.exoclick.com/banner/video.mp4"))
+        assertFalse(isVideoStreamUrl("https://cdn.example.com/preview/clip.mp4"))
+        assertFalse(isVideoStreamUrl("https://cdn.example.com/vast/midroll.mp4"))
+        assertFalse(isVideoStreamUrl("https://cdn.example.com/analytics/beacon.mp4"))
+    }
+
+    @Test
+    fun ranksCandidatesMasterHlsOverDashOverVariantOverDirectOverImage() {
+        val ranked = rankMediaCandidates(
+            listOf(
+                MediaCandidate("https://cdn.example.com/photo.jpg"),
+                MediaCandidate("https://cdn.exoclick.com/banner.mp4"),
+                MediaCandidate("https://cdn.example.com/seg1.ts"),
+                MediaCandidate("https://cdn.example.com/video.webm"),
+                MediaCandidate("https://cdn.example.com/video.mp4"),
+                MediaCandidate("https://cdn.example.com/720p.m3u8"),
+                MediaCandidate("https://cdn.example.com/stream.mpd"),
+                MediaCandidate("https://cdn.example.com/master.m3u8")
+            )
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/master.m3u8",
+                "https://cdn.example.com/stream.mpd",
+                "https://cdn.example.com/720p.m3u8",
+                "https://cdn.example.com/video.mp4",
+                "https://cdn.example.com/video.webm",
+                "https://cdn.example.com/seg1.ts",
+                "https://cdn.example.com/photo.jpg"
+            ),
+            ranked.map { it.url }
+        )
     }
 
     @Test
@@ -97,12 +180,21 @@ class UrlExtractorTest {
     }
 
     @Test
+    fun detectsDrmHintsForCommonSystems() {
+        assertNotNull(detectDrmHint("ERROR: This video uses Widevine DRM"))
+        assertNotNull(detectDrmHint("urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95"))
+        assertNotNull(detectDrmHint("skd://key.example.com/fairplay"))
+        assertNotNull(detectDrmHint("#EXT-X-KEY:METHOD=SAMPLE-AES"))
+        assertNull(detectDrmHint("HTTP Error 403: Forbidden"))
+    }
+
+    @Test
     fun detectsFacebookPhotoUrlsWithoutMatchingVideos() {
         assertTrue(isFacebookPhotoUrl("https://www.facebook.com/share/p/18kMUZ8ywW/"))
         assertTrue(isFacebookPhotoUrl("https://www.facebook.com/photo?fbid=123"))
-        assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/share/r/abc123/"))
-        assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/share/v/abc123/"))
-        assertEquals(false, isFacebookPhotoUrl("https://www.facebook.com/reel/123456"))
+        assertFalse(isFacebookPhotoUrl("https://www.facebook.com/share/r/abc123/"))
+        assertFalse(isFacebookPhotoUrl("https://www.facebook.com/share/v/abc123/"))
+        assertFalse(isFacebookPhotoUrl("https://www.facebook.com/reel/123456"))
     }
 
     @Test

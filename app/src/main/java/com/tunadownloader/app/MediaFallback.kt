@@ -2,6 +2,7 @@ package com.tunadownloader.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaScannerConnection
 import android.os.Handler
 import android.os.Looper
@@ -17,66 +18,162 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.resume
 
 data class FallbackResult(
     val files: List<File> = emptyList(),
     val streamUrl: String? = null,
     val cookieHeader: String? = null,
+    val referer: String? = null,
+    val origin: String? = null,
+    val userAgent: String? = null,
+    val drmHint: String? = null,
     val note: String? = null
 )
 
+private data class SniffOutcome(
+    val candidates: List<MediaCandidate> = emptyList(),
+    val cookieHeader: String? = null,
+    val userAgent: String? = null,
+    val drmHint: String? = null
+)
+
 /**
- * Fallback media downloader when yt-dlp fails (e.g. Instagram photo/carousel posts,
- * Facebook share/photo posts, or sites blocking non-browser TLS fingerprints with 403).
+ * Multi-tier fallback media extractor & downloader when yt-dlp fails:
+ * Tier 1: Instagram API / WebView JSON / embed
+ * Tier 2: WebView deep sniffer (JS fetch/XHR/video.src/MutationObserver hooks + iframe/JSON-LD/player configs + shouldInterceptRequest)
+ * Tier 3: Direct HTTP HTML + JSON-LD + regex extraction with cookie jar & Referer/Origin forwarding
  */
 class MediaFallback(private val context: Context) {
 
     suspend fun download(pageUrl: String, downloadDir: File): FallbackResult {
+        val origin = originFromUrl(pageUrl)
+
+        // Tier 1: Domain-specific Instagram extractor
         val shortcode = extractInstagramShortcode(pageUrl)
         if (shortcode != null) {
             val igResult = tryInstagramApiOrEmbed(shortcode, downloadDir)
             if (igResult.files.isNotEmpty()) return igResult
         }
 
-        val webViewUrls = extractAllViaWebView(pageUrl)
-        if (webViewUrls.isNotEmpty()) {
-            val wvCookies = CookieManager.getInstance().getCookie(pageUrl)
-            val hls = webViewUrls.firstOrNull { isHlsUrl(it) }
-            if (hls != null) {
-                return FallbackResult(streamUrl = hls, cookieHeader = wvCookies)
+        // Tier 2: Multi-layer WebView deep sniffer
+        val sniff = extractViaWebView(pageUrl)
+        if (sniff.candidates.isNotEmpty()) {
+            val bestStream = sniff.candidates.firstOrNull { it.score >= 25 }
+            if (bestStream != null) {
+                val isManifest = bestStream.url.contains(".m3u8", ignoreCase = true) ||
+                    bestStream.url.contains(".mpd", ignoreCase = true)
+                if (isManifest) {
+                    return FallbackResult(
+                        streamUrl = bestStream.url,
+                        cookieHeader = sniff.cookieHeader,
+                        referer = pageUrl,
+                        origin = origin,
+                        userAgent = sniff.userAgent ?: DEFAULT_USER_AGENT,
+                        drmHint = sniff.drmHint
+                    )
+                }
+                val directHeaders = buildHeaders(pageUrl, origin, sniff.userAgent)
+                val files = downloadFilesParallel(listOf(bestStream.url), sniff.cookieHeader, downloadDir, directHeaders)
+                if (files.isNotEmpty()) {
+                    return FallbackResult(
+                        files = files,
+                        cookieHeader = sniff.cookieHeader,
+                        referer = pageUrl,
+                        origin = origin,
+                        userAgent = sniff.userAgent ?: DEFAULT_USER_AGENT,
+                        drmHint = sniff.drmHint
+                    )
+                }
+                // Let DownloadService try yt-dlp with forwarded headers if direct download was blocked
+                return FallbackResult(
+                    streamUrl = bestStream.url,
+                    cookieHeader = sniff.cookieHeader,
+                    referer = pageUrl,
+                    origin = origin,
+                    userAgent = sniff.userAgent ?: DEFAULT_USER_AGENT,
+                    drmHint = sniff.drmHint
+                )
             }
-            val videoUrls = webViewUrls.filter { isDirectVideoUrl(it) }
-            val targets = videoUrls.ifEmpty { webViewUrls }
-            val files = downloadFilesParallel(targets, wvCookies, downloadDir)
-            if (files.isNotEmpty()) return FallbackResult(files = files)
+
+            val imageUrls = sniff.candidates.map { it.url }
+            val files = downloadFilesParallel(
+                imageUrls,
+                sniff.cookieHeader,
+                downloadDir,
+                buildHeaders(pageUrl, origin, sniff.userAgent)
+            )
+            if (files.isNotEmpty()) {
+                return FallbackResult(files = files, drmHint = sniff.drmHint)
+            }
         }
 
+        // Tier 3: Direct HTTP HTML + JSON-LD + regex extraction with cookie jar
         val cookieHeader = CookieManager.getInstance().getCookie(pageUrl)
-        val directUrls = runCatching {
-            extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
-        }.getOrDefault(emptyList())
-        val hlsDirect = directUrls.firstOrNull { isHlsUrl(it) }
-        if (hlsDirect != null) {
-            return FallbackResult(streamUrl = hlsDirect, cookieHeader = cookieHeader)
+        val headers = buildHeaders(pageUrl, origin, DEFAULT_USER_AGENT)
+        val html = runCatching { fetchText(pageUrl, cookieHeader, headers) }.getOrNull()
+        val htmlDrm = detectDrmHint(html) ?: sniff.drmHint
+        if (!html.isNullOrBlank()) {
+            val directUrls = extractAllMediaUrlsFromHtml(html)
+            val ranked = rankMediaCandidates(directUrls.map { MediaCandidate(it, source = "html") })
+            val bestStream = ranked.firstOrNull { it.score >= 25 }
+            if (bestStream != null) {
+                val isManifest = bestStream.url.contains(".m3u8", ignoreCase = true) ||
+                    bestStream.url.contains(".mpd", ignoreCase = true)
+                if (isManifest) {
+                    return FallbackResult(
+                        streamUrl = bestStream.url,
+                        cookieHeader = cookieHeader,
+                        referer = pageUrl,
+                        origin = origin,
+                        userAgent = DEFAULT_USER_AGENT,
+                        drmHint = htmlDrm
+                    )
+                }
+                val files = downloadFilesParallel(listOf(bestStream.url), cookieHeader, downloadDir, headers)
+                if (files.isNotEmpty()) return FallbackResult(files = files, drmHint = htmlDrm)
+                return FallbackResult(
+                    streamUrl = bestStream.url,
+                    cookieHeader = cookieHeader,
+                    referer = pageUrl,
+                    origin = origin,
+                    userAgent = DEFAULT_USER_AGENT,
+                    drmHint = htmlDrm
+                )
+            }
+            val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir, headers)
+            if (files.isNotEmpty()) return FallbackResult(files = files, drmHint = htmlDrm)
         }
-        val directVideos = directUrls.filter { isDirectVideoUrl(it) }
-        val files = downloadFilesParallel(directVideos.ifEmpty { directUrls }, cookieHeader, downloadDir)
-        if (files.isNotEmpty()) return FallbackResult(files = files)
 
-        return FallbackResult()
+        return FallbackResult(drmHint = htmlDrm)
     }
 
-    private fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
-
-    private fun isDirectVideoUrl(url: String): Boolean {
-        val clean = url.substringBefore('?').lowercase()
-        return clean.endsWith(".mp4") || clean.endsWith(".webm") || clean.endsWith(".mov") || clean.endsWith(".mkv")
+    /** Downloads a single direct media URL with forwarded session headers, magic-byte validation, and atomic rename. */
+    fun downloadDirectFile(
+        mediaUrl: String,
+        cookieHeader: String?,
+        downloadDir: File,
+        referer: String? = null,
+        origin: String? = null,
+        userAgent: String? = null
+    ): File? {
+        val headers = buildHeaders(referer, origin, userAgent)
+        return downloadFile(mediaUrl, cookieHeader, downloadDir, headers)
     }
+
+    private fun buildHeaders(referer: String?, origin: String?, userAgent: String?): Map<String, String> =
+        buildMap {
+            if (!referer.isNullOrBlank()) put("Referer", referer)
+            if (!origin.isNullOrBlank()) put("Origin", origin)
+            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+        }
 
     private suspend fun tryInstagramApiOrEmbed(shortcode: String, downloadDir: File): FallbackResult {
         val cookieHeader = CookieManager.getInstance().getCookie("https://www.instagram.com")
@@ -85,6 +182,7 @@ class MediaFallback(private val context: Context) {
             put("X-IG-App-ID", "936619743392459")
             put("X-Requested-With", "XMLHttpRequest")
             put("Referer", "https://www.instagram.com/p/$shortcode/")
+            put("Origin", "https://www.instagram.com")
             extractCookieValue(cookieHeader, "csrftoken")?.let { put("X-CSRFToken", it) }
         }
 
@@ -109,7 +207,7 @@ class MediaFallback(private val context: Context) {
         }
 
         if (apiUrls.isNotEmpty()) {
-            val files = downloadFilesParallel(apiUrls, cookieHeader, downloadDir)
+            val files = downloadFilesParallel(apiUrls, cookieHeader, downloadDir, igHeaders)
             if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
@@ -286,7 +384,7 @@ class MediaFallback(private val context: Context) {
                                 """.trimIndent()
                                 webView.evaluateJavascript(collectJs) { raw ->
                                     val unescaped = runCatching {
-                                        org.json.JSONTokener(raw).nextValue()?.toString()
+                                        JSONTokener(raw).nextValue()?.toString()
                                     }.getOrNull()?.takeIf { it.startsWith("{") }
                                     cleanupAndResume(unescaped)
                                 }
@@ -299,21 +397,30 @@ class MediaFallback(private val context: Context) {
         }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun extractAllViaWebView(pageUrl: String): List<String> = withContext(Dispatchers.Main) {
-        withTimeoutOrNull(18_000L) {
+    private suspend fun extractViaWebView(
+        pageUrl: String,
+        maxWaitAfterFinishMs: Long = 5_500L,
+        totalTimeoutMs: Long = 20_000L
+    ): SniffOutcome = withContext(Dispatchers.Main) {
+        withTimeoutOrNull(totalTimeoutMs) {
             suspendCancellableCoroutine { cont ->
                 val webView = WebView(context).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
+                    settings.userAgentString = DEFAULT_USER_AGENT
                 }
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(webView, true)
 
-                val interceptedVideos = java.util.concurrent.CopyOnWriteArrayList<String>()
+                val intercepted = CopyOnWriteArrayList<MediaCandidate>()
+                val handler = Handler(Looper.getMainLooper())
+                val ua = webView.settings.userAgentString ?: DEFAULT_USER_AGENT
 
-                val cleanupAndResume = { result: List<String> ->
+                val cleanupAndResume = { result: SniffOutcome ->
                     if (cont.isActive) {
+                        handler.removeCallbacksAndMessages(null)
                         webView.stopLoading()
                         webView.destroy()
                         cont.resume(result)
@@ -321,7 +428,8 @@ class MediaFallback(private val context: Context) {
                 }
 
                 cont.invokeOnCancellation {
-                    Handler(Looper.getMainLooper()).post {
+                    handler.post {
+                        handler.removeCallbacksAndMessages(null)
                         webView.stopLoading()
                         webView.destroy()
                     }
@@ -332,98 +440,225 @@ class MediaFallback(private val context: Context) {
                     pageUrl.contains("x.com", ignoreCase = true) ||
                     pageUrl.contains("twitter.com", ignoreCase = true)
 
-                val jsExtract = """
+                // Inject lightweight hooks for fetch, XHR, HTMLMediaElement.src, MutationObserver, and DRM calls
+                val jsHook = """
                     (function() {
-                        if (!$preferImagesOnly) {
-                            var fvKey = Object.keys(window).find(function(k) { return k.indexOf('flashvars_') === 0 && window[k] && window[k].mediaDefinitions; });
-                            if (fvKey) {
-                                var defs = window[fvKey].mediaDefinitions.filter(function(d) { return d.videoUrl; });
-                                var directMp4 = defs.filter(function(d) { return d.format === 'mp4' && d.videoUrl.indexOf('get_media') === -1 && d.videoUrl.indexOf('.mp4') !== -1; });
-                                var hls = defs.filter(function(d) { return d.format === 'hls' || d.videoUrl.indexOf('.m3u8') !== -1; });
-                                var pick = directMp4.length ? directMp4[directMp4.length - 1] : (hls.length ? hls[hls.length - 1] : null);
-                                if (pick && pick.videoUrl) return JSON.stringify([pick.videoUrl]);
+                        if (window.__tunaHooked) return;
+                        window.__tunaHooked = true;
+                        window.__tunaMedia = window.__tunaMedia || [];
+                        window.__tunaDrm = window.__tunaDrm || '';
+                        function record(u) {
+                            if (typeof u !== 'string') return;
+                            if (u.indexOf('http://') === 0 || u.indexOf('https://') === 0) {
+                                if (/\.(m3u8|mpd|mp4|webm|mov|mkv|m4s|ts)(\?|$|#)/i.test(u)) {
+                                    window.__tunaMedia.push(u);
+                                }
                             }
-                            var v = document.querySelector('video source[src], video[src]');
-                            if (v && v.src && v.src.indexOf('blob:') !== 0) return JSON.stringify([v.src]);
-                            var ogV = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]');
-                            if (ogV && ogV.content) return JSON.stringify([ogV.content]);
-                            var html = document.documentElement.innerHTML.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
-                            var mp4 = html.match(/https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/i);
-                            if (mp4) return JSON.stringify([mp4[0]]);
-                            var m3u8 = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
-                            if (m3u8) return JSON.stringify([m3u8[0]]);
                         }
-
-                        var set = {};
-                        document.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(function(img) {
-                            var u = img.src.replace(/([?&]name=)[^&]+/, '$1large');
-                            set[u] = 1;
-                        });
-                        document.querySelectorAll('img[src*="scontent"]').forEach(function(img) {
-                            if (img.naturalWidth >= 250 && img.naturalHeight >= 250) {
-                                set[img.src] = 1;
+                        if (window.fetch) {
+                            var origFetch = window.fetch;
+                            window.fetch = function(input) {
+                                try { record(typeof input === 'string' ? input : (input && input.url)); } catch (e) {}
+                                return origFetch.apply(this, arguments);
+                            };
+                        }
+                        if (window.XMLHttpRequest) {
+                            var origOpen = XMLHttpRequest.prototype.open;
+                            XMLHttpRequest.prototype.open = function(method, url) {
+                                try { record(url); } catch (e) {}
+                                return origOpen.apply(this, arguments);
+                            };
+                        }
+                        try {
+                            var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+                            if (desc && desc.set) {
+                                Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+                                    get: desc.get,
+                                    set: function(v) { try { record(v); } catch (e) {} return desc.set.call(this, v); }
+                                });
                             }
-                        });
-                        var imgs = Object.keys(set);
-                        if (imgs.length > 0) return JSON.stringify(imgs);
-
-                        var ogImgs = [];
-                        document.querySelectorAll('meta[property="og:image"]').forEach(function(m) {
-                            if (m.content) ogImgs.push(m.content);
-                        });
-                        return ogImgs.length ? JSON.stringify(ogImgs) : '[]';
+                        } catch (e) {}
+                        if (navigator.requestMediaKeySystemAccess) {
+                            var origDrm = navigator.requestMediaKeySystemAccess.bind(navigator);
+                            navigator.requestMediaKeySystemAccess = function(ks) {
+                                window.__tunaDrm = String(ks || 'drm');
+                                return origDrm.apply(null, arguments);
+                            };
+                        }
+                        try {
+                            var obs = new MutationObserver(function(muts) {
+                                for (var i = 0; i < muts.length; i++) {
+                                    var nodes = muts[i].addedNodes || [];
+                                    for (var j = 0; j < nodes.length; j++) {
+                                        var el = nodes[j];
+                                        if (!el || !el.querySelectorAll) continue;
+                                        if (el.tagName === 'VIDEO' || el.tagName === 'SOURCE') record(el.src || el.currentSrc);
+                                        var els = el.querySelectorAll('video, source');
+                                        for (var k = 0; k < els.length; k++) record(els[k].src || els[k].currentSrc);
+                                    }
+                                }
+                            });
+                            if (document.documentElement) {
+                                obs.observe(document.documentElement, { childList: true, subtree: true });
+                            }
+                        } catch (e) {}
                     })();
                 """.trimIndent()
 
-                var settled = false
+                // Collect from hooked streams, DOM, same-origin iframes, JSON-LD, og:video, flashvars_*, ytInitialPlayerResponse, regex
+                val jsCollect = """
+                    (function() {
+                        var urls = [];
+                        var seen = {};
+                        var drm = window.__tunaDrm || '';
+                        function add(u) {
+                            if (typeof u !== 'string') return;
+                            u = u.replace(/\\\//g, '/').replace(/\\u0026/g, '&').trim();
+                            if ((u.indexOf('http://') === 0 || u.indexOf('https://') === 0) && !seen[u]) {
+                                seen[u] = 1;
+                                urls.push(u);
+                            }
+                        }
+                        function scanDoc(doc) {
+                            if (!doc) return;
+                            if (!$preferImagesOnly) {
+                                doc.querySelectorAll('video, video source').forEach(function(v) {
+                                    add(v.currentSrc || v.src);
+                                });
+                                doc.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]').forEach(function(m) {
+                                    add(m.content);
+                                });
+                                doc.querySelectorAll('script[type="application/ld+json"]').forEach(function(s) {
+                                    try {
+                                        var data = JSON.parse(s.textContent || '{}');
+                                        var list = Array.isArray(data) ? data : [data];
+                                        list.forEach(function(item) {
+                                            if (item && item.contentUrl) add(item.contentUrl);
+                                            if (item && Array.isArray(item['@graph'])) {
+                                                item['@graph'].forEach(function(g) { if (g && g.contentUrl) add(g.contentUrl); });
+                                            }
+                                        });
+                                    } catch (e) {}
+                                });
+                                var html = (doc.documentElement && doc.documentElement.innerHTML || '').replace(/\\\//g, '/').replace(/\\u0026/g, '&');
+                                (html.match(/https?:\/\/[^"'\s<>\\]+\.(?:m3u8|mpd|mp4|webm|mov)(?:\?[^"'\s<>\\]*)?/gi) || []).slice(0, 20).forEach(add);
+                            }
+                            doc.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(function(img) {
+                                add(img.src.replace(/([?&]name=)[^&]+/, '$1large'));
+                            });
+                            doc.querySelectorAll('img[src*="scontent"]').forEach(function(img) {
+                                if (img.naturalWidth >= 250 && img.naturalHeight >= 250) add(img.src);
+                            });
+                            doc.querySelectorAll('meta[property="og:image"]').forEach(function(m) { add(m.content); });
+                        }
+                        if (!$preferImagesOnly) {
+                            (window.__tunaMedia || []).forEach(add);
+                            Object.keys(window).forEach(function(k) {
+                                if (k.indexOf('flashvars_') === 0 && window[k] && Array.isArray(window[k].mediaDefinitions)) {
+                                    window[k].mediaDefinitions.forEach(function(d) {
+                                        if (d && d.videoUrl && d.videoUrl.indexOf('get_media') === -1) add(d.videoUrl);
+                                    });
+                                }
+                            });
+                            var yp = window.ytInitialPlayerResponse;
+                            if (yp && yp.streamingData) {
+                                add(yp.streamingData.hlsManifestUrl);
+                                add(yp.streamingData.dashManifestUrl);
+                                [].concat(yp.streamingData.formats || [], yp.streamingData.adaptiveFormats || []).forEach(function(f) {
+                                    if (f && f.url) add(f.url);
+                                });
+                            }
+                        }
+                        scanDoc(document);
+                        document.querySelectorAll('iframe').forEach(function(f) {
+                            try { if (f.contentDocument) scanDoc(f.contentDocument); } catch (e) {}
+                        });
+                        return JSON.stringify({ urls: urls, drm: drm });
+                    })();
+                """.trimIndent()
+
+                fun finishWithCollected(jsUrls: List<String>, jsDrm: String?) {
+                    val cookies = cm.getCookie(pageUrl)
+                    val combined = if (preferImagesOnly) {
+                        jsUrls.map { MediaCandidate(it, source = "dom") }
+                    } else {
+                        intercepted + jsUrls.map { MediaCandidate(it, source = "js") }
+                    }
+                    val ranked = rankMediaCandidates(combined)
+                    cleanupAndResume(
+                        SniffOutcome(
+                            candidates = ranked,
+                            cookieHeader = cookies,
+                            userAgent = ua,
+                            drmHint = detectDrmHint(jsDrm)
+                        )
+                    )
+                }
+
+                var pageFinished = false
+                var finishTimeMs = 0L
+
+                val pollRunnable = object : Runnable {
+                    override fun run() {
+                        if (!cont.isActive) return
+                        val bestIntercepted = rankMediaCandidates(intercepted.toList()).firstOrNull()
+                        val elapsed = System.currentTimeMillis() - finishTimeMs
+                        val hasMasterManifest = !preferImagesOnly && bestIntercepted != null && bestIntercepted.score >= 90
+                        if (hasMasterManifest || elapsed >= maxWaitAfterFinishMs) {
+                            webView.evaluateJavascript(jsCollect) { raw ->
+                                val parsed = runCatching {
+                                    val jsonStr = JSONTokener(raw).nextValue()?.toString() ?: "{}"
+                                    val obj = JSONObject(jsonStr)
+                                    val arr: JSONArray = obj.optJSONArray("urls") ?: JSONArray()
+                                    val list = (0 until arr.length()).mapNotNull { i ->
+                                        normalizeMediaUrl(arr.optString(i))
+                                    }
+                                    list to obj.optString("drm").takeIf { it.isNotBlank() }
+                                }.getOrDefault(emptyList<String>() to null)
+                                finishWithCollected(parsed.first, parsed.second)
+                            }
+                        } else {
+                            handler.postDelayed(this, 500L)
+                        }
+                    }
+                }
+
                 webView.webViewClient = object : WebViewClient() {
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        view?.evaluateJavascript(jsHook, null)
+                        super.onPageStarted(view, url, favicon)
+                    }
+
                     override fun shouldInterceptRequest(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
-                        if (reqUrl != null && isVideoStreamUrl(reqUrl)) {
-                            interceptedVideos.add(reqUrl)
+                        val accept = request?.requestHeaders?.get("Accept").orEmpty()
+                        if (reqUrl != null && isVideoStreamUrl(reqUrl, accept)) {
+                            intercepted.add(MediaCandidate(reqUrl, contentType = accept, source = "intercept"))
                         }
                         return super.shouldInterceptRequest(view, request)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
-                        if (settled) return
-                        settled = true
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            if (!cont.isActive) return@postDelayed
-                            val sniffed = selectBestVideoStreamUrl(interceptedVideos)
-                            webView.evaluateJavascript(jsExtract) { raw ->
-                                val jsUrls = runCatching {
-                                    val jsonStr = org.json.JSONTokener(raw).nextValue()?.toString() ?: "[]"
-                                    val arr = org.json.JSONArray(jsonStr)
-                                    (0 until arr.length()).mapNotNull { i ->
-                                        arr.optString(i).takeIf { it.startsWith("http") }
-                                    }
-                                }.getOrDefault(emptyList())
-
-                                val jsHasVideo = jsUrls.firstOrNull()?.let { isVideoStreamUrl(it) } == true
-                                val finalUrls = when {
-                                    preferImagesOnly -> jsUrls
-                                    pageUrl.contains("pornhub.", ignoreCase = true) && jsHasVideo -> jsUrls
-                                    sniffed != null -> listOf(sniffed)
-                                    else -> jsUrls
-                                }
-                                cleanupAndResume(finalUrls)
-                            }
-                        }, 4000L)
+                        view?.evaluateJavascript(jsHook, null)
+                        if (pageFinished) return
+                        pageFinished = true
+                        finishTimeMs = System.currentTimeMillis()
+                        handler.postDelayed(pollRunnable, 1_500L)
                     }
                 }
+
                 if (pageUrl.contains("pornhub.", ignoreCase = true)) {
                     val host = runCatching { URL(pageUrl).host }.getOrNull()
                     if (!host.isNullOrBlank()) {
-                        CookieManager.getInstance().setCookie("https://$host", "accessAgeDisclaimerPH=1; path=/")
+                        cm.setCookie("https://$host", "accessAgeDisclaimerPH=1; path=/")
                     }
                 }
                 webView.loadUrl(pageUrl)
             }
-        } ?: emptyList()
+        } ?: SniffOutcome()
     }
 
     private fun fetchText(
@@ -438,37 +673,57 @@ class MediaFallback(private val context: Context) {
     private suspend fun downloadFilesParallel(
         urls: List<String>,
         cookieHeader: String?,
-        downloadDir: File
+        downloadDir: File,
+        extraHeaders: Map<String, String> = emptyMap()
     ): List<File> = coroutineScope {
         urls.map { url ->
-            async(Dispatchers.IO) { downloadFile(url, cookieHeader, downloadDir) }
+            async(Dispatchers.IO) { downloadFile(url, cookieHeader, downloadDir, extraHeaders) }
         }.awaitAll().filterNotNull()
     }
 
-    private fun downloadFile(mediaUrl: String, cookieHeader: String?, downloadDir: File): File? {
+    private fun downloadFile(
+        mediaUrl: String,
+        cookieHeader: String?,
+        downloadDir: File,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): File? {
+        var partFile: File? = null
         return runCatching {
-            val conn = openConnection(mediaUrl, cookieHeader)
+            val conn = openConnection(mediaUrl, cookieHeader, extraHeaders)
             if (conn.responseCode !in 200..299) return null
             val contentType = conn.contentType.orEmpty()
-            if (contentType.startsWith("text/", ignoreCase = true)) return null
+            if (contentType.startsWith("text/", ignoreCase = true) ||
+                contentType.contains("json", ignoreCase = true)
+            ) {
+                return null
+            }
 
             conn.inputStream.use { input ->
-                val header = ByteArray(16)
+                val header = ByteArray(64)
                 val read = input.read(header)
                 if (read <= 0) return null
                 val slice = if (read == header.size) header else header.copyOf(read)
                 val ext = detectMediaExtension(slice, contentType) ?: return null
 
-                val outFile = File(downloadDir, "media_${System.currentTimeMillis()}_${(100..999).random()}.$ext")
-                outFile.outputStream().use { output ->
+                val baseName = "media_${System.currentTimeMillis()}_${(100..999).random()}"
+                partFile = File(downloadDir, "$baseName.$ext.part")
+                val finalFile = File(downloadDir, "$baseName.$ext")
+                partFile!!.outputStream().use { output ->
                     output.write(slice)
                     input.copyTo(output)
                 }
-                if (!downloadDir.absolutePath.startsWith(context.filesDir.absolutePath)) {
-                    MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
+                if (partFile!!.length() <= 0L) {
+                    partFile?.delete()
+                    return null
                 }
-                outFile
+                val committed = if (partFile!!.renameTo(finalFile)) finalFile else partFile!!
+                if (!downloadDir.absolutePath.startsWith(context.filesDir.absolutePath)) {
+                    MediaScannerConnection.scanFile(context, arrayOf(committed.absolutePath), null, null)
+                }
+                committed
             }
+        }.onFailure {
+            partFile?.delete()
         }.getOrNull()
     }
 
@@ -480,15 +735,19 @@ class MediaFallback(private val context: Context) {
         return (URL(targetUrl).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
             connectTimeout = 15_000
-            readTimeout = 15_000
-            setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
-            )
+            readTimeout = 20_000
+            setRequestProperty("User-Agent", extraHeaders["User-Agent"] ?: DEFAULT_USER_AGENT)
             if (!cookieHeader.isNullOrBlank()) {
                 setRequestProperty("Cookie", cookieHeader)
             }
-            extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+            extraHeaders.forEach { (k, v) ->
+                if (!k.equals("User-Agent", ignoreCase = true)) setRequestProperty(k, v)
+            }
         }
+    }
+
+    companion object {
+        const val DEFAULT_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
     }
 }
