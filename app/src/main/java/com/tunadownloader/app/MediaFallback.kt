@@ -46,11 +46,13 @@ class MediaFallback(private val context: Context) {
         val webViewUrls = extractAllViaWebView(pageUrl)
         if (webViewUrls.isNotEmpty()) {
             val wvCookies = CookieManager.getInstance().getCookie(pageUrl)
-            val first = webViewUrls.first()
-            if (isHlsUrl(first)) {
-                return FallbackResult(streamUrl = first, cookieHeader = wvCookies)
+            val hls = webViewUrls.firstOrNull { isHlsUrl(it) }
+            if (hls != null) {
+                return FallbackResult(streamUrl = hls, cookieHeader = wvCookies)
             }
-            val files = downloadFilesParallel(webViewUrls, wvCookies, downloadDir)
+            val videoUrls = webViewUrls.filter { isDirectVideoUrl(it) }
+            val targets = videoUrls.ifEmpty { webViewUrls }
+            val files = downloadFilesParallel(targets, wvCookies, downloadDir)
             if (files.isNotEmpty()) return FallbackResult(files = files)
         }
 
@@ -58,17 +60,23 @@ class MediaFallback(private val context: Context) {
         val directUrls = runCatching {
             extractAllMediaUrlsFromHtml(fetchText(pageUrl, cookieHeader))
         }.getOrDefault(emptyList())
-        val firstDirect = directUrls.firstOrNull()
-        if (firstDirect != null && isHlsUrl(firstDirect)) {
-            return FallbackResult(streamUrl = firstDirect, cookieHeader = cookieHeader)
+        val hlsDirect = directUrls.firstOrNull { isHlsUrl(it) }
+        if (hlsDirect != null) {
+            return FallbackResult(streamUrl = hlsDirect, cookieHeader = cookieHeader)
         }
-        val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir)
+        val directVideos = directUrls.filter { isDirectVideoUrl(it) }
+        val files = downloadFilesParallel(directVideos.ifEmpty { directUrls }, cookieHeader, downloadDir)
         if (files.isNotEmpty()) return FallbackResult(files = files)
 
         return FallbackResult()
     }
 
     private fun isHlsUrl(url: String): Boolean = url.contains(".m3u8", ignoreCase = true)
+
+    private fun isDirectVideoUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').lowercase()
+        return clean.endsWith(".mp4") || clean.endsWith(".webm") || clean.endsWith(".mov") || clean.endsWith(".mkv")
+    }
 
     private suspend fun tryInstagramApiOrEmbed(shortcode: String, downloadDir: File): FallbackResult {
         val cookieHeader = CookieManager.getInstance().getCookie("https://www.instagram.com")
