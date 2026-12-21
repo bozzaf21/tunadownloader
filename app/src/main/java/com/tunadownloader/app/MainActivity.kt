@@ -339,6 +339,9 @@ class MainActivity : AppCompatActivity() {
                     addOption("-o", "${downloadDir.absolutePath}/%(title).80s.%(ext)s")
                     addOption("-f", "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc][ext=mp4]/best[ext=mp4]/best")
                     addOption("-N", "8")
+                    addOption("--merge-output-format", "mp4")
+                    addOption("--remux-video", "mp4")
+                    addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
                     addOption("--downloader", "http,https:libaria2c.so")
                     addOption("--downloader-args", "aria2c:-x 16 -s 16 -k 1M --file-allocation=none")
                     if (url.contains("instagram.com", ignoreCase = true) && igCookiesFile.exists()) {
@@ -384,8 +387,11 @@ class MainActivity : AppCompatActivity() {
                 val hlsSuccess = fallback.streamUrl?.let { streamUrl ->
                     runCatching {
                         val hlsReq = YoutubeDLRequest(streamUrl).apply {
-                            addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.mp4")
+                            addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.%(ext)s")
                             addOption("-f", "best[ext=mp4]/best")
+                            addOption("--merge-output-format", "mp4")
+                            addOption("--remux-video", "mp4")
+                            addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
                             addOption("-N", "8")
                             addOption("--referer", url)
                             addOption("--user-agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36")
