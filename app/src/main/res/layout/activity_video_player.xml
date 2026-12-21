@@ -88,13 +88,22 @@
             android:textColor="#FFFFFF" />
     </LinearLayout>
 
-    <Button
+    <androidx.appcompat.widget.AppCompatButton
         android:id="@+id/btnUnlock"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center_vertical|start"
         android:layout_marginStart="16dp"
+        android:background="@drawable/bg_pill_outline"
+        android:fontFamily="sans-serif-medium"
+        android:minHeight="40dp"
+        android:paddingStart="18dp"
+        android:paddingEnd="18dp"
+        android:stateListAnimator="@null"
         android:text="Mở khóa"
+        android:textAllCaps="false"
+        android:textColor="@color/jet_ink"
+        android:textSize="13sp"
         android:visibility="gone" />
 
     <TextView
@@ -102,12 +111,12 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
-        android:background="#AA000000"
+        android:background="@drawable/bg_terminal"
+        android:fontFamily="monospace"
         android:paddingHorizontal="20dp"
         android:paddingVertical="12dp"
-        android:textColor="#FFFFFF"
-        android:textSize="18sp"
-        android:textStyle="bold"
+        android:textColor="@color/paper"
+        android:textSize="16sp"
         android:visibility="gone" />
 
 </FrameLayout>

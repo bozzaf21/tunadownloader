@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- xAI Design System Tokens (tokens (1).json) -->
+    <color name="jet_ink">#0A0A0A</color>
+    <color name="charcoal">#151515</color>
+    <color name="fog">#858585</color>
+    <color name="pewter">#9D9D9D</color>
+    <color name="steel">#545454</color>
+    <color name="dove">#D5D9E2</color>
+    <color name="cream">#F9F8F6</color>
+    <color name="paper">#FFFFFF</color>
+    <color name="sand">#F2EDE5</color>
+    <color name="slate">#3B3B3B</color>
+
+    <!-- Terminal accents (code-block mocks only) -->
+    <color name="ember">#FF5F57</color>
+    <color name="sunbeam">#FFBD2E</color>
+    <color name="sprout">#28C840</color>
+
+    <!-- Terminal text -->
+    <color name="terminal_text">#E8E8E6</color>
+    <color name="terminal_muted">#9D9D9D</color>
+    <color name="terminal_border">#2A2A2A</color>
+</resources>

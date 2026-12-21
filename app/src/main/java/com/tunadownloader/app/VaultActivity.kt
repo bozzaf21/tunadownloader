@@ -8,8 +8,10 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -30,6 +32,7 @@ class VaultActivity : AppCompatActivity() {
 
     private lateinit var listView: ListView
     private lateinit var tvEmpty: TextView
+    private lateinit var tvCount: TextView
     private var files: List<File> = emptyList()
 
     private val vaultDir: File
@@ -37,42 +40,19 @@ class VaultActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_vault)
 
-        tvEmpty = TextView(this).apply {
-            text = "Kho riêng đang trống.\nHãy tích 'Lưu vào Kho riêng' trước khi tải."
-            setPadding(48, 64, 48, 48)
+        tvEmpty = findViewById(R.id.tvEmpty)
+        tvCount = findViewById(R.id.tvCount)
+        listView = findViewById(R.id.listView)
+        listView.setOnItemClickListener { _, _, position, _ ->
+            files.getOrNull(position)?.let { openViewer(it) }
         }
-        listView = ListView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-            setOnItemClickListener { _, _, position, _ ->
-                files.getOrNull(position)?.let { openViewer(it) }
-            }
-            setOnItemLongClickListener { _, _, position, _ ->
-                files.getOrNull(position)?.let { showActions(it) }
-                true
-            }
+        listView.setOnItemLongClickListener { _, _, position, _ ->
+            files.getOrNull(position)?.let { showActions(it) }
+            true
         }
-        val hint = TextView(this).apply {
-            text = "Chạm để xem • Giữ lâu để Chuyển ra Bộ sưu tập hoặc Xóa"
-            setPadding(32, 24, 32, 16)
-        }
-        val backBtn = Button(this).apply {
-            text = "Quay lại"
-            setOnClickListener { finish() }
-        }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            addView(hint)
-            addView(tvEmpty)
-            addView(listView)
-            addView(backBtn)
-        }
-        setContentView(root)
+        findViewById<Button>(R.id.btnBack).setOnClickListener { finish() }
         refreshList()
     }
 
@@ -81,14 +61,25 @@ class VaultActivity : AppCompatActivity() {
             ?.filter { it.isFile }
             ?.sortedByDescending { it.lastModified() }
             ?: emptyList()
-        tvEmpty.visibility = if (files.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
-        val labels = files.map { f ->
-            val tag = if (isVideoFile(f)) "[VIDEO]" else "[ẢNH]"
-            val sizeKb = f.length() / 1024
-            val sizeText = if (sizeKb >= 1024) "${sizeKb / 1024} MB" else "$sizeKb KB"
-            "$tag ${f.name} ($sizeText)"
+        tvCount.text = "${files.size} tệp"
+        tvEmpty.visibility = if (files.isEmpty()) View.VISIBLE else View.GONE
+        listView.adapter = object : BaseAdapter() {
+            override fun getCount(): Int = files.size
+            override fun getItem(position: Int): File = files[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = convertView ?: LayoutInflater.from(this@VaultActivity)
+                    .inflate(R.layout.item_vault, parent, false)
+                val f = files[position]
+                val isVideo = isVideoFile(f)
+                val sizeKb = f.length() / 1024
+                val sizeText = if (sizeKb >= 1024) "${sizeKb / 1024} MB" else "$sizeKb KB"
+                view.findViewById<TextView>(R.id.tvBadge).text = if (isVideo) "VIDEO" else "ẢNH"
+                view.findViewById<TextView>(R.id.tvName).text = f.name
+                view.findViewById<TextView>(R.id.tvMeta).text = "${f.extension.uppercase()} · $sizeText"
+                return view
+            }
         }
-        listView.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
     }
 
     private fun isVideoFile(file: File): Boolean =

@@ -80,6 +80,9 @@ class MainActivity : AppCompatActivity() {
         progressBar = findViewById(R.id.progressBar)
         tvStatus = findViewById(R.id.tvStatus)
 
+        val appVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("1.0")
+        findViewById<TextView>(R.id.tvVersion)?.text = "v$appVer"
+
         requestLegacyStorageIfNeeded()
         requestNotificationPermissionIfNeeded()
 
