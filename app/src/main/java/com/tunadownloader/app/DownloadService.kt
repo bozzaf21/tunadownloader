@@ -278,11 +278,14 @@ class DownloadService : Service() {
                 mp4File.absolutePath
             )
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-            val libDir = File(pkgDir, "lib")
-            if (libDir.exists()) {
-                pb.environment()["LD_LIBRARY_PATH"] =
-                    "${libDir.absolutePath}:${applicationInfo.nativeLibraryDir}"
-            }
+            val packagesDir = File(noBackupFilesDir, "youtubedl-android/packages")
+            val ldPaths = listOf(
+                File(pkgDir, "lib"),
+                File(packagesDir, "python/usr/lib"),
+                File(packagesDir, "aria2c/usr/lib"),
+                File(applicationInfo.nativeLibraryDir)
+            ).filter { it.exists() }.joinToString(":") { it.absolutePath }
+            pb.environment()["LD_LIBRARY_PATH"] = ldPaths
             val proc = pb.start()
             val output = proc.inputStream.bufferedReader().readText()
             val code = proc.waitFor()
