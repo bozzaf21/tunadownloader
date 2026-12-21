@@ -30,6 +30,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -148,13 +150,47 @@ class MainActivity : AppCompatActivity() {
 
         btnCopyLog.setOnClickListener { copyDebugLog() }
         btnUpdate.setOnClickListener { checkAndInstallUpdate() }
-        btnVault.setOnClickListener { startActivity(Intent(this, VaultActivity::class.java)) }
+        btnVault.setOnClickListener { openVaultWithBiometric() }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    private fun openVaultWithBiometric() {
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val canAuth = BiometricManager.from(this).canAuthenticate(authenticators)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(this, "Máy chưa bật vân tay/khóa màn hình, mở trực tiếp Kho riêng.", Toast.LENGTH_SHORT).show()
+            startActivity(Intent(this, VaultActivity::class.java))
+            return
+        }
+
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                super.onAuthenticationSucceeded(result)
+                startActivity(Intent(this@MainActivity, VaultActivity::class.java))
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                super.onAuthenticationError(errorCode, errString)
+                if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                    errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                ) {
+                    Toast.makeText(this@MainActivity, "Xác thực thất bại: $errString", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Mở khóa Kho riêng")
+            .setSubtitle("Quét vân tay hoặc nhập mã khóa máy để xem")
+            .setAllowedAuthenticators(authenticators)
+            .build()
+        prompt.authenticate(info)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
