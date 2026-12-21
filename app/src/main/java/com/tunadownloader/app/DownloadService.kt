@@ -171,10 +171,11 @@ class DownloadService : Service() {
                 hlsSuccess -> {
                     val rawFile = downloadDir.listFiles()?.firstOrNull { it.name.startsWith(outBase) }
                     val cleanTs = if (rawFile != null) stripFakePngToTs(rawFile) else null
+                    val remuxError = arrayOfNulls<String>(1)
                     val outFile = when {
                         cleanTs != null -> {
                             report(100, "Đang đóng gói lại MP4 (faststart)...")
-                            remuxTsToMp4(cleanTs) ?: cleanTs
+                            remuxTsToMp4(cleanTs, remuxError) ?: cleanTs
                         }
                         else -> rawFile
                     }
@@ -185,7 +186,7 @@ class DownloadService : Service() {
                         val mb = file.length() / (1024 * 1024)
                         val note = when {
                             cleanTs != null && outFile != cleanTs -> "đã gỡ PNG giả + remux MP4 -> "
-                            cleanTs != null -> "đã gỡ PNG giả (TS) -> "
+                            cleanTs != null -> "đã gỡ PNG giả (TS, remux lỗi: ${remuxError[0] ?: "?"}) -> "
                             else -> ""
                         }
                         " (${note}${file.name}, ${mb}MB, format=${ext ?: "hex:" + hdr.take(4).joinToString("") { "%02x".format(it) }})"
@@ -253,12 +254,21 @@ class DownloadService : Service() {
         }.getOrNull()
     }
 
-    /** Remuxes a clean MPEG-TS file into a faststart MP4 with a full seek index via bundled libffmpeg.so. */
-    private fun remuxTsToMp4(tsFile: File): File? {
-        val ffmpegBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        if (!ffmpegBin.exists()) return null
+    /** Remuxes a clean MPEG-TS file into a faststart MP4 with a full seek index via bundled ffmpeg. */
+    private fun remuxTsToMp4(tsFile: File, errOut: Array<String?>): File? {
+        val pkgDir = File(noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr")
+        val extractedBin = File(pkgDir, "bin/ffmpeg")
+        val nativeBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        val ffmpegBin = when {
+            extractedBin.exists() -> extractedBin
+            nativeBin.exists() -> nativeBin
+            else -> {
+                errOut[0] = "không thấy ffmpeg"
+                return null
+            }
+        }
         val mp4File = File(tsFile.parentFile, tsFile.nameWithoutExtension + ".mp4")
-        return runCatching {
+        return try {
             val cmd = listOf(
                 ffmpegBin.absolutePath, "-y",
                 "-i", tsFile.absolutePath,
@@ -267,16 +277,28 @@ class DownloadService : Service() {
                 "-movflags", "+faststart",
                 mp4File.absolutePath
             )
-            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            proc.inputStream.bufferedReader().readText()
-            if (proc.waitFor() == 0 && mp4File.exists() && mp4File.length() > 0L) {
+            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+            val libDir = File(pkgDir, "lib")
+            if (libDir.exists()) {
+                pb.environment()["LD_LIBRARY_PATH"] =
+                    "${libDir.absolutePath}:${applicationInfo.nativeLibraryDir}"
+            }
+            val proc = pb.start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            if (code == 0 && mp4File.exists() && mp4File.length() > 0L) {
                 tsFile.delete()
                 mp4File
             } else {
+                errOut[0] = "exit=$code ${output.takeLast(160).trim()}"
                 mp4File.delete()
                 null
             }
-        }.getOrNull()
+        } catch (e: Exception) {
+            errOut[0] = e.message
+            mp4File.delete()
+            null
+        }
     }
 
     private fun scanDir(dir: File) {
