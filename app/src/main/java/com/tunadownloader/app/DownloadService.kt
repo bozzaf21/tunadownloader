@@ -125,13 +125,17 @@ class DownloadService : Service() {
             val fallback = MediaFallback(applicationContext).download(url, downloadDir)
 
             var hlsError: String? = null
+            val outBase = "video_${System.currentTimeMillis()}"
+            val hlsTail = ArrayDeque<String>()
             val hlsSuccess = fallback.streamUrl?.let { streamUrl ->
                 try {
                     val hlsReq = YoutubeDLRequest(streamUrl).apply {
-                        addOption("-o", "${downloadDir.absolutePath}/video_${System.currentTimeMillis()}.%(ext)s")
+                        addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
                         addOption("-f", "best[ext=mp4]/best")
                         addOption("--merge-output-format", "mp4")
                         addOption("--remux-video", "mp4")
+                        addOption("--fixup", "force")
+                        addOption("--no-hls-use-mpegts")
                         addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
                         addOption("-N", "8")
                         addOption("--referer", url)
@@ -140,7 +144,11 @@ class DownloadService : Service() {
                             addOption("--add-header", "Cookie:${fallback.cookieHeader}")
                         }
                     }
-                    YoutubeDL.getInstance().execute(hlsReq) { progress, eta, _ ->
+                    YoutubeDL.getInstance().execute(hlsReq) { progress, eta, line ->
+                        if (line.isNotBlank()) {
+                            if (hlsTail.size >= 5) hlsTail.removeFirst()
+                            hlsTail.addLast(line.trim().take(120))
+                        }
                         if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải video: ${progress.toInt()}% (còn ${eta}s)")
                     }
                     scanDir(downloadDir)
@@ -154,12 +162,21 @@ class DownloadService : Service() {
             } ?: false
 
             when {
-                hlsSuccess -> finish("Tải video xong! Đã lưu tại Downloads/SocialDownloader", done = true)
+                hlsSuccess -> {
+                    val outFile = downloadDir.listFiles()?.firstOrNull { it.name.startsWith(outBase) }
+                    val diag = outFile?.let { file ->
+                        val hdr = ByteArray(12).also { buf -> runCatching { file.inputStream().use { s -> s.read(buf) } } }
+                        val ext = detectMediaExtension(hdr, "")
+                        val mb = file.length() / (1024 * 1024)
+                        " (${file.name}, ${mb}MB, format=${ext ?: "hex:" + hdr.take(4).joinToString("") { "%02x".format(it) }})"
+                    }.orEmpty()
+                    finish("Tải video xong!$diag", done = true)
+                }
                 fallback.files.isNotEmpty() -> finish(
                     fallback.note ?: "Đã tải xong ${fallback.files.size} file vào Downloads/SocialDownloader",
                     done = true
                 )
-                else -> finish("Tải thất bại: ${hlsError ?: e.message}")
+                else -> finish("Tải thất bại: ${hlsError ?: e.message}" + if (hlsTail.isNotEmpty()) "\n${hlsTail.joinToString("\n")}" else "")
             }
         }
     }
