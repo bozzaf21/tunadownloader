@@ -287,6 +287,14 @@ class UrlExtractorTest {
     fun handlesPinterestUrlsUpgradesToOriginalsAndScopesRelayJson() {
         assertTrue(isPinterestUrl("https://pin.it/4zLDBJMYA"))
         assertEquals("987654321", extractPinterestPinId("https://www.pinterest.com/pin/987654321/"))
+        assertEquals(
+            "https://www.pinterest.com/pin/1112741020465095001/" to "1112741020465095001",
+            normalizePinterestUrl("https://www.pinterest.com/pin/1112741020465095001/sent/?invite_code=abc&sender=999")
+        )
+        assertEquals(
+            "https://www.pinterest.com/alice/decor-ideas/" to null,
+            normalizePinterestUrl("https://www.pinterest.com/alice/decor-ideas/?sfo=1")
+        )
         assertTrue(isPinterestBoardUrl("https://www.pinterest.com/alice/decor-ideas/"))
         assertFalse(isPinterestBoardUrl("https://www.pinterest.com/pin/987654321/"))
         assertEquals(

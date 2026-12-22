@@ -184,6 +184,16 @@ class MainActivity : AppCompatActivity() {
         btnVault.setOnClickListener { openVaultWithBiometric() }
     }
 
+    override fun onResume() {
+        super.onResume()
+        MediaFallback.attachHostView(findViewById(android.R.id.content))
+    }
+
+    override fun onPause() {
+        MediaFallback.attachHostView(null)
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

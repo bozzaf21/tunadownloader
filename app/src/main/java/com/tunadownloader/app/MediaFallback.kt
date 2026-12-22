@@ -4,15 +4,20 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -84,7 +89,11 @@ class MediaFallback(private val context: Context) {
                 }
             }
         }
-        return if (isTikTokUrl(current)) cleanTikTokUrl(current) else current
+        return when {
+            isTikTokUrl(current) -> cleanTikTokUrl(current)
+            isPinterestUrl(current) -> normalizePinterestUrl(current).first
+            else -> current
+        }
     }
 
     /** Downloads X/Twitter post photos via FxTwitter public API at original resolution (name=orig). */
@@ -171,22 +180,60 @@ class MediaFallback(private val context: Context) {
         return FallbackResult()
     }
 
+    /** Fetches clean Pin JSON directly from Pinterest's public PinResource/get endpoint (no OkHttp dependency needed). */
+    private fun fetchPinterestPinJson(pinId: String): JSONObject? {
+        return runCatching {
+            val dataParam = """{"options":{"id":"$pinId","field_set_key":"unauth_react_main_pin"}}"""
+            val apiUrl = "https://www.pinterest.com/resource/PinResource/get/" +
+                "?source_url=${java.net.URLEncoder.encode("/pin/$pinId/", "UTF-8")}" +
+                "&data=${java.net.URLEncoder.encode(dataParam, "UTF-8")}"
+            val apiHeaders = mapOf(
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept" to "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With" to "XMLHttpRequest",
+                "Referer" to "https://www.pinterest.com/pin/$pinId/"
+            )
+            val body = fetchText(apiUrl, null, apiHeaders)
+            JSONObject(body).optJSONObject("resource_response")?.optJSONObject("data")
+        }.getOrNull()
+    }
+
     /**
-     * Pinterest extractor: follows pin.it redirects, parses ONLY scoped relay/PWS JSON blocks
-     * (never full-page .m3u8 regex), prioritizes Carousel -> Idea/Story -> Pin Video -> Single Image -> Board.
+     * Pinterest extractor: follows pin.it redirects, normalizes /sent/ URLs to /pin/{id}/,
+     * calls PinResource/get API FIRST, then falls back to scoped relay/PWS JSON blocks in clean HTML.
      */
     suspend fun tryPinterest(pageUrl: String, downloadDir: File): FallbackResult {
-        val resolved = resolveRedirectUrl(pageUrl)
-        val pinId = extractPinterestPinId(resolved)
+        val rawResolved = resolveRedirectUrl(pageUrl)
+        val (resolved, pinId) = normalizePinterestUrl(rawResolved)
         val isBoard = isPinterestBoardUrl(resolved)
-        val cookieHeader = CookieManager.getInstance().getCookie(resolved)
-        val headers = buildHeaders(resolved, originFromUrl(resolved), DEFAULT_USER_AGENT)
-        val html = runCatching { fetchText(resolved, cookieHeader, headers) }.getOrNull() ?: return FallbackResult(resolvedUrl = resolved)
 
-        val blocks = extractPinterestScriptJsonBlocks(html, pinId)
-        val parsed = extractPinterestMediaFromBlocks(blocks, pinId, isBoard)
+        // Fast-path: PinResource/get JSON API (skips yt-dlp entirely for photo/carousel/idea pins)
+        var parsed = if (pinId != null) {
+            val apiData = fetchPinterestPinJson(pinId)
+            if (apiData != null) {
+                extractFromPinterestPinNode(apiData).let { res ->
+                    res.copy(source = res.source.replace("pinterest-", "pinterest-api-"))
+                }
+            } else {
+                PinterestMediaResult()
+            }
+        } else {
+            PinterestMediaResult()
+        }
+
+        // Fallback: parse ONLY scoped <script> JSON blocks from the cleaned HTML page
         if (parsed.mediaUrls.isEmpty()) {
-            return FallbackResult(resolvedUrl = resolved, branch = "pinterest-json")
+            val cookieHeader = CookieManager.getInstance().getCookie(resolved)
+            val headers = buildHeaders(resolved, originFromUrl(resolved), DEFAULT_USER_AGENT)
+            val html = runCatching { fetchText(resolved, cookieHeader, headers) }.getOrNull()
+            if (!html.isNullOrBlank()) {
+                val blocks = extractPinterestScriptJsonBlocks(html, pinId)
+                parsed = extractPinterestMediaFromBlocks(blocks, pinId, isBoard)
+            }
+        }
+
+        if (parsed.mediaUrls.isEmpty()) {
+            return FallbackResult(resolvedUrl = resolved, branch = "pinterest-api")
         }
 
         if (parsed.isVideo) {
@@ -196,7 +243,7 @@ class MediaFallback(private val context: Context) {
                 referer = resolved,
                 origin = originFromUrl(resolved),
                 userAgent = DEFAULT_USER_AGENT,
-                branch = "pinterest-video",
+                branch = parsed.source,
                 resolvedUrl = resolved,
                 allowImageOutput = false
             )
@@ -805,13 +852,18 @@ class MediaFallback(private val context: Context) {
     ): SniffOutcome = withContext(Dispatchers.Main) {
         withTimeoutOrNull(totalTimeoutMs) {
             suspendCancellableCoroutine { cont ->
-                val webView = WebView(context).apply {
+                val hostGroup = hostViewRef?.get()
+                val webView = WebView(hostGroup?.context ?: context).apply {
                     visibility = View.INVISIBLE // Avoid View.GONE so embedded JS players still initialize
-                    measure(
-                        View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY)
-                    )
-                    layout(0, 0, 360, 640)
+                    alpha = 0f
+                    layoutParams = ViewGroup.LayoutParams(360, 640)
+                    if (hostGroup == null) {
+                        measure(
+                            View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY)
+                        )
+                        layout(0, 0, 360, 640)
+                    }
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
@@ -820,6 +872,9 @@ class MediaFallback(private val context: Context) {
                     settings.userAgentString = (settings.userAgentString ?: DEFAULT_USER_AGENT)
                         .replace("; wv", "")
                 }
+                if (hostGroup != null) {
+                    runCatching { hostGroup.addView(webView) }
+                }
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
                 cm.setAcceptThirdPartyCookies(webView, true)
@@ -827,15 +882,51 @@ class MediaFallback(private val context: Context) {
                 val intercepted = CopyOnWriteArrayList<MediaCandidate>()
                 val capturedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
                 val seenHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                val foundIframes = CopyOnWriteArrayList<String>()
+                val totalRequests = AtomicInteger(0)
                 val pageHost = runCatching { URL(pageUrl).host?.lowercase() }.getOrNull()
+                @Volatile var currentLoadedUrl = pageUrl
+                @Volatile var promotedIframe = false
+                @Volatile var lastTitle = ""
                 val handler = Handler(Looper.getMainLooper())
                 val ua = webView.settings.userAgentString ?: DEFAULT_USER_AGENT
+
+                // Register JS bridge so XHR/fetch hooks can report disguised #EXTM3U playlists (.txt/.png/no ext)
+                webView.addJavascriptInterface(object {
+                    @JavascriptInterface
+                    fun onStreamFound(streamUrl: String?) {
+                        val norm = normalizeMediaUrl(streamUrl) ?: return
+                        if (isAdOrTrackerUrl(norm) || isImageOrThumbnailUrl(norm)) return
+                        val ref = currentLoadedUrl
+                        capturedHeaders.putIfAbsent(
+                            norm,
+                            mapOf(
+                                "Referer" to ref,
+                                "Origin" to (originFromUrl(ref).orEmpty()),
+                                "User-Agent" to ua
+                            )
+                        )
+                        intercepted.add(
+                            MediaCandidate(
+                                url = norm,
+                                contentType = "application/vnd.apple.mpegurl",
+                                source = "extm3u-hook",
+                                score = 105
+                            )
+                        )
+                    }
+                }, "AndroidSniffer")
+
+                val detachAndDestroy = {
+                    runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+                    runCatching { webView.stopLoading() }
+                    runCatching { webView.destroy() }
+                }
 
                 val cleanupAndResume = { result: SniffOutcome ->
                     if (cont.isActive) {
                         handler.removeCallbacksAndMessages(null)
-                        webView.stopLoading()
-                        webView.destroy()
+                        detachAndDestroy()
                         cont.resume(result)
                     }
                 }
@@ -843,8 +934,7 @@ class MediaFallback(private val context: Context) {
                 cont.invokeOnCancellation {
                     handler.post {
                         handler.removeCallbacksAndMessages(null)
-                        webView.stopLoading()
-                        webView.destroy()
+                        detachAndDestroy()
                     }
                 }
 
@@ -872,13 +962,31 @@ class MediaFallback(private val context: Context) {
                             var origFetch = window.fetch;
                             window.fetch = function(input) {
                                 try { record(typeof input === 'string' ? input : (input && input.url)); } catch (e) {}
-                                return origFetch.apply(this, arguments);
+                                return origFetch.apply(this, arguments).then(function(res) {
+                                    try {
+                                        var clone = res.clone();
+                                        clone.text().then(function(txt) {
+                                            if (txt && txt.trim().indexOf('#EXTM3U') === 0 && window.AndroidSniffer) {
+                                                window.AndroidSniffer.onStreamFound(res.url || (typeof input === 'string' ? input : (input && input.url)));
+                                            }
+                                        }).catch(function() {});
+                                    } catch (e) {}
+                                    return res;
+                                });
                             };
                         }
                         if (window.XMLHttpRequest) {
                             var origOpen = XMLHttpRequest.prototype.open;
                             XMLHttpRequest.prototype.open = function(method, url) {
+                                this._tunaUrl = url;
                                 try { record(url); } catch (e) {}
+                                this.addEventListener('load', function() {
+                                    try {
+                                        if (typeof this.responseText === 'string' && this.responseText.trim().indexOf('#EXTM3U') === 0 && window.AndroidSniffer) {
+                                            window.AndroidSniffer.onStreamFound(this.responseURL || this._tunaUrl);
+                                        }
+                                    } catch (e) {}
+                                });
                                 return origOpen.apply(this, arguments);
                             };
                         }
@@ -1007,6 +1115,21 @@ class MediaFallback(private val context: Context) {
                     })();
                 """.trimIndent()
 
+                val jsFindIframes = """
+                    (function() {
+                        var out = [];
+                        var seen = {};
+                        document.querySelectorAll('iframe').forEach(function(f) {
+                            var src = f.src || f.getAttribute('data-src') || f.getAttribute('data-lazy-src') || '';
+                            if (src && src.indexOf('http') === 0 && !/ads|banner|doubleclick|google|facebook|comment/i.test(src) && !seen[src]) {
+                                seen[src] = 1;
+                                out.push(src);
+                            }
+                        });
+                        return JSON.stringify(out.slice(0, 4));
+                    })();
+                """.trimIndent()
+
                 fun finishWithCollected(jsUrls: List<String>, jsDrm: String?) {
                     val combined = if (preferImagesOnly) {
                         jsUrls.map { MediaCandidate(it, source = "dom") }
@@ -1017,13 +1140,16 @@ class MediaFallback(private val context: Context) {
                     val ranked = rankMediaCandidates(filtered)
                     val topUrl = ranked.firstOrNull()?.url
                     val reqHeaders = topUrl?.let { capturedHeaders[it] }.orEmpty()
-                    val ref = reqHeaders["Referer"] ?: reqHeaders["Origin"] ?: pageUrl
+                    val ref = reqHeaders["Referer"] ?: reqHeaders["Origin"] ?: currentLoadedUrl
                     val orig = reqHeaders["Origin"] ?: originFromUrl(ref) ?: originFromUrl(pageUrl)
-                    val cookies = reqHeaders["Cookie"] ?: topUrl?.let { cm.getCookie(it) } ?: cm.getCookie(pageUrl)
+                    val cookies = reqHeaders["Cookie"] ?: topUrl?.let { cm.getCookie(it) } ?: cm.getCookie(currentLoadedUrl) ?: cm.getCookie(pageUrl)
                     val thirdParty = seenHosts.filter { it != pageHost }.take(5).joinToString(",")
+                    val iframeLog = foundIframes.take(2).joinToString(", ") { it.take(80) }
+                    val cfHint = if (lastTitle.contains("just a moment", true) || lastTitle.contains("cloudflare", true)) " [Cloudflare?]" else ""
                     val trace = buildString {
-                        append("WebView Sniffer: intercepted=${intercepted.size}, js=${jsUrls.size}, hosts=[$thirdParty]")
-                        if (topUrl != null) append(", top=${topUrl.take(90)}, referer=$ref")
+                        append("WebView Sniffer: title='${lastTitle.take(40)}'$cfHint, reqs=${totalRequests.get()}, intercepted=${intercepted.size}, js=${jsUrls.size}, hosts=[$thirdParty]")
+                        if (iframeLog.isNotBlank()) append("\niframes=[$iframeLog]")
+                        if (topUrl != null) append("\ntop=${topUrl.take(100)}, referer=$ref")
                     }
                     cleanupAndResume(
                         SniffOutcome(
@@ -1072,6 +1198,16 @@ class MediaFallback(private val context: Context) {
                 }
 
                 webView.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val targetHost = request?.url?.host?.lowercase().orEmpty()
+                        val allowedHost = runCatching { Uri.parse(currentLoadedUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+                        // Block ad popups/redirects away from the active page or promoted player iframe
+                        return allowedHost.isNotBlank() && targetHost.isNotBlank() && !targetHost.endsWith(allowedHost)
+                    }
+
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         view?.evaluateJavascript(jsHook, null)
                         super.onPageStarted(view, url, favicon)
@@ -1081,6 +1217,7 @@ class MediaFallback(private val context: Context) {
                         view: WebView?,
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
+                        totalRequests.incrementAndGet()
                         val reqUrl = request?.url?.toString()
                         if (reqUrl != null) {
                             request.url?.host?.lowercase()?.let { seenHosts.add(it) }
@@ -1095,8 +1232,33 @@ class MediaFallback(private val context: Context) {
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
+                        lastTitle = view?.title.orEmpty()
                         view?.evaluateJavascript(jsHook, null)
                         view?.evaluateJavascript(jsClickToPlay, null)
+
+                        // Escape Same-Origin: promote the first non-ad player iframe to top-level with Referer
+                        if (!preferImagesOnly && !promotedIframe && view != null) {
+                            view.evaluateJavascript(jsFindIframes) { raw ->
+                                if (!cont.isActive || promotedIframe) return@evaluateJavascript
+                                val frames = runCatching {
+                                    val jsonStr = JSONTokener(raw).nextValue()?.toString() ?: "[]"
+                                    val arr = JSONArray(jsonStr)
+                                    (0 until arr.length()).mapNotNull { normalizeMediaUrl(arr.optString(it)) }
+                                }.getOrDefault(emptyList())
+                                if (frames.isNotEmpty()) {
+                                    foundIframes.addAll(frames.filterNot { foundIframes.contains(it) })
+                                    val playerUrl = frames.first()
+                                    val iframeHost = runCatching { Uri.parse(playerUrl).host?.lowercase() }.getOrNull()
+                                    if (iframeHost != null && iframeHost != pageHost && intercepted.isEmpty()) {
+                                        promotedIframe = true
+                                        currentLoadedUrl = playerUrl
+                                        finishTimeMs = System.currentTimeMillis()
+                                        view.loadUrl(playerUrl, mapOf("Referer" to pageUrl))
+                                    }
+                                }
+                            }
+                        }
+
                         if (pageFinished) return
                         pageFinished = true
                         finishTimeMs = System.currentTimeMillis()
@@ -1206,5 +1368,13 @@ class MediaFallback(private val context: Context) {
     companion object {
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
+
+        @Volatile
+        private var hostViewRef: WeakReference<ViewGroup>? = null
+
+        /** Registers MainActivity's content view so WebView Sniffer can attach to a real view tree safely. */
+        fun attachHostView(group: ViewGroup?) {
+            hostViewRef = group?.let { WeakReference(it) }
+        }
     }
 }

@@ -170,10 +170,10 @@ class DownloadService : Service() {
         if (!downloadDir.exists()) downloadDir.mkdirs()
 
         val fallbackHelper = MediaFallback(applicationContext)
-        val url = if (isPinterestUrl(rawUrl) || isTikTokUrl(rawUrl)) {
-            fallbackHelper.resolveRedirectUrl(rawUrl)
-        } else {
-            rawUrl
+        val url = when {
+            isPinterestUrl(rawUrl) -> normalizePinterestUrl(fallbackHelper.resolveRedirectUrl(rawUrl)).first
+            isTikTokUrl(rawUrl) -> fallbackHelper.resolveRedirectUrl(rawUrl)
+            else -> rawUrl
         }
 
         // Photo-first routes: avoid yt-dlp video extractor grabbing wrong media or failing
@@ -287,10 +287,31 @@ class DownloadService : Service() {
             }
         }
 
+        // If Pinterest failed with No video formats, route strictly to Pinterest Image Extractor (never WebView Sniffer)
+        if (isPinterestUrl(url)) {
+            val pinId = extractPinterestPinId(url)
+            report(10, "Fallback -> Pinterest Image Extractor (Pin ${pinId ?: "board"})")
+            val pinRes = fallbackHelper.tryPinterest(url, downloadDir)
+            if (pinRes.files.isNotEmpty()) {
+                finishWithFiles(pinRes.branch, pinRes.resolvedUrl ?: url, pinRes.files, destLabel, isPrivate)
+                return
+            }
+            val pinHint = classifyDownloadError(primaryCombined)
+            finish(
+                buildString {
+                    append("Tải thất bại: không lấy được ảnh/video Pinterest.")
+                    if (pinHint != null) append("\n$pinHint")
+                    append("\nFallback -> Pinterest Image Extractor (Pin ${pinId ?: "board"})")
+                    append("\nResolved URL: $url")
+                    if (primaryTail.isNotEmpty()) append("\n${primaryTail.joinToString("\n")}")
+                }
+            )
+            return
+        }
+
         // Strategy 2: Platform/WebView fallback (explicitly log Unsupported URL / No video formats trigger)
         val allowImages = isFacebookPhotoUrl(url) ||
             extractInstagramShortcode(url) != null ||
-            isPinterestUrl(url) ||
             isTikTokUrl(url) ||
             tweetRef != null
         val triggerReason = when {

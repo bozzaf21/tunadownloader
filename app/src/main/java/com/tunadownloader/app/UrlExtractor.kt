@@ -167,6 +167,17 @@ fun isPinterestUrl(url: String): Boolean {
 fun extractPinterestPinId(url: String): String? =
     PINTEREST_PIN_REGEX.find(url)?.groupValues?.getOrNull(1)
 
+/** Normalizes any Pinterest URL (including /sent/?invite_code=...) to https://www.pinterest.com/pin/{id}/ or clean path. */
+fun normalizePinterestUrl(resolvedUrl: String): Pair<String, String?> {
+    val pinId = extractPinterestPinId(resolvedUrl)
+    val cleanUrl = if (pinId != null) {
+        "https://www.pinterest.com/pin/$pinId/"
+    } else {
+        resolvedUrl.substringBefore('?')
+    }
+    return cleanUrl to pinId
+}
+
 /** Returns true if a resolved Pinterest URL looks like a board page (/{username}/{board}/). */
 fun isPinterestBoardUrl(url: String): Boolean {
     if (!isPinterestUrl(url) || extractPinterestPinId(url) != null) return false
