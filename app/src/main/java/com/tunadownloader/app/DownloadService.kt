@@ -287,13 +287,18 @@ class DownloadService : Service() {
             }
         }
 
-        // Strategy 2: Platform/WebView fallback (video-only for generic/embedded sites to prevent thumbnail saves)
+        // Strategy 2: Platform/WebView fallback (explicitly log Unsupported URL / No video formats trigger)
         val allowImages = isFacebookPhotoUrl(url) ||
             extractInstagramShortcode(url) != null ||
             isPinterestUrl(url) ||
             isTikTokUrl(url) ||
             tweetRef != null
-        report(0, "Đang dò luồng media nâng cao...")
+        val triggerReason = when {
+            primaryCombined.contains("unsupported url", ignoreCase = true) -> "Unsupported URL"
+            primaryCombined.contains("no video formats", ignoreCase = true) -> "No video formats"
+            else -> "yt-dlp failed"
+        }
+        report(0, "Fallback -> WebView Sniffer ($triggerReason): đang quét luồng stream...")
         val fallback = fallbackHelper.download(url, downloadDir, allowImageOutput = allowImages)
         if (fallback.files.isNotEmpty() && fallback.streamUrl == null) {
             finishWithFiles(fallback.branch, fallback.resolvedUrl ?: url, fallback.files, destLabel, isPrivate, fallback.note)
@@ -303,7 +308,7 @@ class DownloadService : Service() {
         val outBase = "video_${System.currentTimeMillis()}"
         val streamUrl = fallback.streamUrl
         val referer = fallback.referer ?: url
-        val origin = fallback.origin ?: pageOrigin
+        val origin = fallback.origin ?: originFromUrl(referer) ?: pageOrigin
         val userAgent = fallback.userAgent ?: MediaFallback.DEFAULT_USER_AGENT
         val cookieHeader = fallback.cookieHeader
         val hlsTail = ArrayDeque<String>()
@@ -419,6 +424,9 @@ class DownloadService : Service() {
             val msg = buildString {
                 append("Tải thất bại: ${streamError ?: primaryError ?: "không rõ lỗi"}")
                 if (errorHint != null) append("\n$errorHint")
+                append("\nFallback -> WebView Sniffer ($triggerReason)")
+                if (!fallback.trace.isNullOrBlank()) append("\n${fallback.trace}")
+                if (streamUrl != null) append("\nStream: ${streamUrl.take(120)} | Referer: $referer")
                 append("\nResolved URL: $url")
                 if (diagTail.isNotBlank()) append("\n$diagTail")
             }

@@ -6,9 +6,11 @@ import android.graphics.Bitmap
 import android.media.MediaScannerConnection
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +40,8 @@ data class FallbackResult(
     val note: String? = null,
     val branch: String = "fallback",
     val resolvedUrl: String? = null,
-    val allowImageOutput: Boolean = true
+    val allowImageOutput: Boolean = true,
+    val trace: String? = null
 )
 
 private data class SniffOutcome(
@@ -47,7 +50,8 @@ private data class SniffOutcome(
     val referer: String? = null,
     val origin: String? = null,
     val userAgent: String? = null,
-    val drmHint: String? = null
+    val drmHint: String? = null,
+    val trace: String? = null
 )
 
 /**
@@ -419,7 +423,7 @@ class MediaFallback(private val context: Context) {
                 val isManifest = bestStream.url.contains(".m3u8", ignoreCase = true) ||
                     bestStream.url.contains(".mpd", ignoreCase = true)
                 val ref = sniff.referer ?: pageUrl
-                val orig = sniff.origin ?: origin
+                val orig = sniff.origin ?: originFromUrl(ref) ?: origin
                 if (isManifest) {
                     return FallbackResult(
                         streamUrl = bestStream.url,
@@ -430,7 +434,8 @@ class MediaFallback(private val context: Context) {
                         drmHint = sniff.drmHint,
                         branch = "webview-sniffer",
                         resolvedUrl = pageUrl,
-                        allowImageOutput = false
+                        allowImageOutput = false,
+                        trace = sniff.trace
                     )
                 }
                 val directHeaders = buildHeaders(ref, orig, sniff.userAgent)
@@ -445,7 +450,8 @@ class MediaFallback(private val context: Context) {
                         drmHint = sniff.drmHint,
                         branch = "webview-direct",
                         resolvedUrl = pageUrl,
-                        allowImageOutput = false
+                        allowImageOutput = false,
+                        trace = sniff.trace
                     )
                 }
                 // Let DownloadService try yt-dlp with forwarded headers if direct download was blocked
@@ -458,7 +464,8 @@ class MediaFallback(private val context: Context) {
                     drmHint = sniff.drmHint,
                     branch = "webview-sniffer",
                     resolvedUrl = pageUrl,
-                    allowImageOutput = false
+                    allowImageOutput = false,
+                    trace = sniff.trace
                 )
             }
 
@@ -477,7 +484,8 @@ class MediaFallback(private val context: Context) {
                         drmHint = sniff.drmHint,
                         branch = "webview-images",
                         resolvedUrl = pageUrl,
-                        allowImageOutput = true
+                        allowImageOutput = true,
+                        trace = sniff.trace
                     )
                 }
             }
@@ -544,7 +552,7 @@ class MediaFallback(private val context: Context) {
             }
         }
 
-        return FallbackResult(drmHint = htmlDrm, resolvedUrl = pageUrl, allowImageOutput = allowImageOutput)
+        return FallbackResult(drmHint = htmlDrm, resolvedUrl = pageUrl, allowImageOutput = allowImageOutput, trace = sniff.trace)
     }
 
     /** Downloads a single direct media URL with forwarded session headers, magic-byte validation, and atomic rename. */
@@ -798,10 +806,19 @@ class MediaFallback(private val context: Context) {
         withTimeoutOrNull(totalTimeoutMs) {
             suspendCancellableCoroutine { cont ->
                 val webView = WebView(context).apply {
+                    visibility = View.INVISIBLE // Avoid View.GONE so embedded JS players still initialize
+                    measure(
+                        View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY)
+                    )
+                    layout(0, 0, 360, 640)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
-                    settings.userAgentString = DEFAULT_USER_AGENT
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    settings.javaScriptCanOpenWindowsAutomatically = false
+                    settings.userAgentString = (settings.userAgentString ?: DEFAULT_USER_AGENT)
+                        .replace("; wv", "")
                 }
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
@@ -809,6 +826,8 @@ class MediaFallback(private val context: Context) {
 
                 val intercepted = CopyOnWriteArrayList<MediaCandidate>()
                 val capturedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+                val seenHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                val pageHost = runCatching { URL(pageUrl).host?.lowercase() }.getOrNull()
                 val handler = Handler(Looper.getMainLooper())
                 val ua = webView.settings.userAgentString ?: DEFAULT_USER_AGENT
 
@@ -971,6 +990,23 @@ class MediaFallback(private val context: Context) {
                     })();
                 """.trimIndent()
 
+                // Trigger lazy-loaded iframes and click-to-play overlays so JS players fire .m3u8/.mp4 requests
+                val jsClickToPlay = """
+                    (function() {
+                        try {
+                            document.querySelectorAll('iframe[data-src], iframe[data-lazy-src]').forEach(function(f) {
+                                var src = f.getAttribute('data-src') || f.getAttribute('data-lazy-src');
+                                if (src && (!f.src || f.src === 'about:blank')) f.src = src;
+                            });
+                            var el = document.querySelector('video, .play-button, .vjs-big-play-button, .jw-display-icon-container, .plyr__control--overlaid, [class*="play"]');
+                            if (el && typeof el.click === 'function') el.click();
+                            document.querySelectorAll('video').forEach(function(v) {
+                                try { v.muted = true; if (v.play) v.play(); } catch (e) {}
+                            });
+                        } catch (e) {}
+                    })();
+                """.trimIndent()
+
                 fun finishWithCollected(jsUrls: List<String>, jsDrm: String?) {
                     val combined = if (preferImagesOnly) {
                         jsUrls.map { MediaCandidate(it, source = "dom") }
@@ -981,27 +1017,40 @@ class MediaFallback(private val context: Context) {
                     val ranked = rankMediaCandidates(filtered)
                     val topUrl = ranked.firstOrNull()?.url
                     val reqHeaders = topUrl?.let { capturedHeaders[it] }.orEmpty()
+                    val ref = reqHeaders["Referer"] ?: reqHeaders["Origin"] ?: pageUrl
+                    val orig = reqHeaders["Origin"] ?: originFromUrl(ref) ?: originFromUrl(pageUrl)
                     val cookies = reqHeaders["Cookie"] ?: topUrl?.let { cm.getCookie(it) } ?: cm.getCookie(pageUrl)
+                    val thirdParty = seenHosts.filter { it != pageHost }.take(5).joinToString(",")
+                    val trace = buildString {
+                        append("WebView Sniffer: intercepted=${intercepted.size}, js=${jsUrls.size}, hosts=[$thirdParty]")
+                        if (topUrl != null) append(", top=${topUrl.take(90)}, referer=$ref")
+                    }
                     cleanupAndResume(
                         SniffOutcome(
                             candidates = ranked,
                             cookieHeader = cookies,
-                            referer = reqHeaders["Referer"] ?: pageUrl,
-                            origin = reqHeaders["Origin"] ?: originFromUrl(pageUrl),
+                            referer = ref,
+                            origin = orig,
                             userAgent = reqHeaders["User-Agent"] ?: ua,
-                            drmHint = detectDrmHint(jsDrm)
+                            drmHint = detectDrmHint(jsDrm),
+                            trace = trace
                         )
                     )
                 }
 
                 var pageFinished = false
                 var finishTimeMs = 0L
+                var retriedClick = false
 
                 val pollRunnable = object : Runnable {
                     override fun run() {
                         if (!cont.isActive) return
                         val bestIntercepted = rankMediaCandidates(intercepted.toList()).firstOrNull()
                         val elapsed = System.currentTimeMillis() - finishTimeMs
+                        if (!retriedClick && bestIntercepted == null && elapsed >= 2_500L) {
+                            retriedClick = true
+                            webView.evaluateJavascript(jsClickToPlay, null)
+                        }
                         val hasMasterManifest = !preferImagesOnly && bestIntercepted != null && bestIntercepted.score >= 90
                         if (hasMasterManifest || elapsed >= maxWaitAfterFinishMs) {
                             webView.evaluateJavascript(jsCollect) { raw ->
@@ -1033,17 +1082,21 @@ class MediaFallback(private val context: Context) {
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
-                        val headers = request?.requestHeaders.orEmpty()
-                        val accept = headers["Accept"].orEmpty()
-                        if (reqUrl != null && isVideoStreamUrl(reqUrl, accept) && !isImageOrThumbnailUrl(reqUrl)) {
-                            intercepted.add(MediaCandidate(reqUrl, contentType = accept, source = "intercept"))
-                            capturedHeaders[normalizeMediaUrl(reqUrl) ?: reqUrl] = headers
+                        if (reqUrl != null) {
+                            request.url?.host?.lowercase()?.let { seenHosts.add(it) }
+                            val headers = request.requestHeaders.orEmpty()
+                            val accept = headers["Accept"].orEmpty()
+                            if (isVideoStreamUrl(reqUrl, accept) && !isImageOrThumbnailUrl(reqUrl)) {
+                                intercepted.add(MediaCandidate(reqUrl, contentType = accept, source = "intercept"))
+                                capturedHeaders[normalizeMediaUrl(reqUrl) ?: reqUrl] = headers
+                            }
                         }
                         return super.shouldInterceptRequest(view, request)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         view?.evaluateJavascript(jsHook, null)
+                        view?.evaluateJavascript(jsClickToPlay, null)
                         if (pageFinished) return
                         pageFinished = true
                         finishTimeMs = System.currentTimeMillis()
