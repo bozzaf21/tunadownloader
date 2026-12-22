@@ -938,9 +938,9 @@ class MediaFallback(private val context: Context) {
             }
         }
 
-        val outcome = runCatching {
+        val outcome: SniffOutcome? = runCatching {
             withTimeoutOrNull(totalTimeoutMs) {
-                suspendCancellableCoroutine { cont ->
+                suspendCancellableCoroutine<SniffOutcome> { cont ->
                     val hostGroup = hostViewRef?.get()
                     val webView = WebView(hostGroup?.context ?: context).apply {
                         visibility = View.INVISIBLE // Avoid View.GONE so embedded JS players still initialize
