@@ -17,7 +17,7 @@ private val PINTEREST_PIN_REGEX = Regex("""pinterest\.[a-z.]+/pin/(\d+)""", Rege
 private val PINTEREST_BOARD_REGEX = Regex("""pinterest\.[a-z.]+/([^/\s?#]+)/([^/\s?#]+)""", RegexOption.IGNORE_CASE)
 private val PINTEREST_SIZE_PATH_REGEX = Regex("""/\d+x/""")
 private val PINTEREST_RELAY_SCRIPT_REGEX = Regex(
-    """<script[^>]+(?:data-relay-response=["']true["']|id=["']__PWS_INITIAL_PROPS__["'])[^>]*>(.*?)</script>""",
+    """<script[^>]+(?:data-relay-response=["']true["']|id=["']__PWS_(?:INITIAL_PROPS|DATA)__["'])[^>]*>(.*?)</script>""",
     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
 )
 private val VIDEO_TAG_SRC_REGEX = Regex("""<(?:video|source)[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)

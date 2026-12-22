@@ -17,7 +17,9 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -180,27 +182,68 @@ class MediaFallback(private val context: Context) {
         return FallbackResult()
     }
 
-    /** Fetches clean Pin JSON directly from Pinterest's public PinResource/get endpoint (no OkHttp dependency needed). */
-    private fun fetchPinterestPinJson(pinId: String): JSONObject? {
-        return runCatching {
+    /**
+     * Fetches clean Pin JSON directly from Pinterest's public PinResource/get endpoint.
+     * Warms up csrftoken + session cookies from /pin/{id}/ first (bare requests return HTTP 403).
+     * Returns (data, htmlFallback) so callers can reuse the fetched HTML if needed.
+     */
+    private fun fetchPinterestPinJson(pinId: String): Pair<JSONObject?, String?> {
+        val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        val pinUrl = "https://www.pinterest.com/pin/$pinId/"
+        var cookieHeader = CookieManager.getInstance().getCookie(pinUrl)
+        var fetchedHtml: String? = null
+
+        // Step 1: Warm up cookies (csrftoken, _pinterest_sess) via GET /pin/{id}/
+        runCatching {
+            val conn = openConnection(
+                pinUrl,
+                cookieHeader,
+                mapOf("User-Agent" to ua, "Accept-Language" to "en-US,en;q=0.9")
+            )
+            val setCookies = conn.headerFields.entries
+                .firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
+                ?.value.orEmpty()
+            val merged = linkedMapOf<String, String>()
+            cookieHeader?.split(';')?.forEach { part ->
+                val idx = part.indexOf('=')
+                if (idx > 0) merged[part.substring(0, idx).trim()] = part.substring(idx + 1).trim()
+            }
+            setCookies.forEach { sc ->
+                val kv = sc.substringBefore(';')
+                val idx = kv.indexOf('=')
+                if (idx > 0) merged[kv.substring(0, idx).trim()] = kv.substring(idx + 1).trim()
+            }
+            if (merged.isNotEmpty()) {
+                cookieHeader = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            }
+            fetchedHtml = conn.inputStream.bufferedReader().use { it.readText() }
+        }
+
+        val csrf = extractCookieValue(cookieHeader, "csrftoken")
+        val data = runCatching {
             val dataParam = """{"options":{"id":"$pinId","field_set_key":"unauth_react_main_pin"}}"""
             val apiUrl = "https://www.pinterest.com/resource/PinResource/get/" +
                 "?source_url=${java.net.URLEncoder.encode("/pin/$pinId/", "UTF-8")}" +
                 "&data=${java.net.URLEncoder.encode(dataParam, "UTF-8")}"
-            val apiHeaders = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "Accept" to "application/json, text/javascript, */*; q=0.01",
-                "X-Requested-With" to "XMLHttpRequest",
-                "Referer" to "https://www.pinterest.com/pin/$pinId/"
-            )
-            val body = fetchText(apiUrl, null, apiHeaders)
+            val apiHeaders = buildMap {
+                put("User-Agent", ua)
+                put("Accept", "application/json, text/javascript, */*; q=0.01")
+                put("X-Requested-With", "XMLHttpRequest")
+                put("X-Pinterest-AppState", "active")
+                put("X-Pinterest-Source-Url", "/pin/$pinId/")
+                put("X-Pinterest-PWS-Handler", "www/pin/[id].js")
+                put("Referer", pinUrl)
+                if (!csrf.isNullOrBlank()) put("X-CSRFToken", csrf)
+            }
+            val body = fetchText(apiUrl, cookieHeader, apiHeaders)
             JSONObject(body).optJSONObject("resource_response")?.optJSONObject("data")
         }.getOrNull()
+        return data to fetchedHtml
     }
 
     /**
      * Pinterest extractor: follows pin.it redirects, normalizes /sent/ URLs to /pin/{id}/,
-     * calls PinResource/get API FIRST, then falls back to scoped relay/PWS JSON blocks in clean HTML.
+     * calls PinResource/get API FIRST (with warmed CSRF cookie), then falls back to scoped relay/PWS JSON blocks.
      */
     suspend fun tryPinterest(pageUrl: String, downloadDir: File): FallbackResult {
         val rawResolved = resolveRedirectUrl(pageUrl)
@@ -208,8 +251,10 @@ class MediaFallback(private val context: Context) {
         val isBoard = isPinterestBoardUrl(resolved)
 
         // Fast-path: PinResource/get JSON API (skips yt-dlp entirely for photo/carousel/idea pins)
+        var warmedHtml: String? = null
         var parsed = if (pinId != null) {
-            val apiData = fetchPinterestPinJson(pinId)
+            val (apiData, html) = fetchPinterestPinJson(pinId)
+            warmedHtml = html
             if (apiData != null) {
                 extractFromPinterestPinNode(apiData).let { res ->
                     res.copy(source = res.source.replace("pinterest-", "pinterest-api-"))
@@ -223,9 +268,11 @@ class MediaFallback(private val context: Context) {
 
         // Fallback: parse ONLY scoped <script> JSON blocks from the cleaned HTML page
         if (parsed.mediaUrls.isEmpty()) {
-            val cookieHeader = CookieManager.getInstance().getCookie(resolved)
-            val headers = buildHeaders(resolved, originFromUrl(resolved), DEFAULT_USER_AGENT)
-            val html = runCatching { fetchText(resolved, cookieHeader, headers) }.getOrNull()
+            val html = warmedHtml ?: run {
+                val cookieHeader = CookieManager.getInstance().getCookie(resolved)
+                val headers = buildHeaders(resolved, originFromUrl(resolved), DEFAULT_USER_AGENT)
+                runCatching { fetchText(resolved, cookieHeader, headers) }.getOrNull()
+            }
             if (!html.isNullOrBlank()) {
                 val blocks = extractPinterestScriptJsonBlocks(html, pinId)
                 parsed = extractPinterestMediaFromBlocks(blocks, pinId, isBoard)
@@ -885,9 +932,9 @@ class MediaFallback(private val context: Context) {
                 val foundIframes = CopyOnWriteArrayList<String>()
                 val totalRequests = AtomicInteger(0)
                 val pageHost = runCatching { URL(pageUrl).host?.lowercase() }.getOrNull()
-                @Volatile var currentLoadedUrl = pageUrl
-                @Volatile var promotedIframe = false
-                @Volatile var lastTitle = ""
+                val currentLoadedUrl = AtomicReference(pageUrl)
+                val promotedIframe = AtomicBoolean(false)
+                val lastTitle = AtomicReference("")
                 val handler = Handler(Looper.getMainLooper())
                 val ua = webView.settings.userAgentString ?: DEFAULT_USER_AGENT
 
@@ -897,7 +944,7 @@ class MediaFallback(private val context: Context) {
                     fun onStreamFound(streamUrl: String?) {
                         val norm = normalizeMediaUrl(streamUrl) ?: return
                         if (isAdOrTrackerUrl(norm) || isImageOrThumbnailUrl(norm)) return
-                        val ref = currentLoadedUrl
+                        val ref = currentLoadedUrl.get()
                         capturedHeaders.putIfAbsent(
                             norm,
                             mapOf(
@@ -1140,14 +1187,16 @@ class MediaFallback(private val context: Context) {
                     val ranked = rankMediaCandidates(filtered)
                     val topUrl = ranked.firstOrNull()?.url
                     val reqHeaders = topUrl?.let { capturedHeaders[it] }.orEmpty()
-                    val ref = reqHeaders["Referer"] ?: reqHeaders["Origin"] ?: currentLoadedUrl
+                    val activeUrl = currentLoadedUrl.get()
+                    val titleVal = lastTitle.get()
+                    val ref = reqHeaders["Referer"] ?: reqHeaders["Origin"] ?: activeUrl
                     val orig = reqHeaders["Origin"] ?: originFromUrl(ref) ?: originFromUrl(pageUrl)
-                    val cookies = reqHeaders["Cookie"] ?: topUrl?.let { cm.getCookie(it) } ?: cm.getCookie(currentLoadedUrl) ?: cm.getCookie(pageUrl)
+                    val cookies = reqHeaders["Cookie"] ?: topUrl?.let { cm.getCookie(it) } ?: cm.getCookie(activeUrl) ?: cm.getCookie(pageUrl)
                     val thirdParty = seenHosts.filter { it != pageHost }.take(5).joinToString(",")
                     val iframeLog = foundIframes.take(2).joinToString(", ") { it.take(80) }
-                    val cfHint = if (lastTitle.contains("just a moment", true) || lastTitle.contains("cloudflare", true)) " [Cloudflare?]" else ""
+                    val cfHint = if (titleVal.contains("just a moment", true) || titleVal.contains("cloudflare", true)) " [Cloudflare?]" else ""
                     val trace = buildString {
-                        append("WebView Sniffer: title='${lastTitle.take(40)}'$cfHint, reqs=${totalRequests.get()}, intercepted=${intercepted.size}, js=${jsUrls.size}, hosts=[$thirdParty]")
+                        append("WebView Sniffer: title='${titleVal.take(40)}'$cfHint, reqs=${totalRequests.get()}, intercepted=${intercepted.size}, js=${jsUrls.size}, hosts=[$thirdParty]")
                         if (iframeLog.isNotBlank()) append("\niframes=[$iframeLog]")
                         if (topUrl != null) append("\ntop=${topUrl.take(100)}, referer=$ref")
                     }
@@ -1203,7 +1252,7 @@ class MediaFallback(private val context: Context) {
                         request: WebResourceRequest?
                     ): Boolean {
                         val targetHost = request?.url?.host?.lowercase().orEmpty()
-                        val allowedHost = runCatching { Uri.parse(currentLoadedUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+                        val allowedHost = runCatching { Uri.parse(currentLoadedUrl.get()).host?.lowercase().orEmpty() }.getOrDefault("")
                         // Block ad popups/redirects away from the active page or promoted player iframe
                         return allowedHost.isNotBlank() && targetHost.isNotBlank() && !targetHost.endsWith(allowedHost)
                     }
@@ -1232,14 +1281,14 @@ class MediaFallback(private val context: Context) {
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
-                        lastTitle = view?.title.orEmpty()
+                        lastTitle.set(view?.title.orEmpty())
                         view?.evaluateJavascript(jsHook, null)
                         view?.evaluateJavascript(jsClickToPlay, null)
 
                         // Escape Same-Origin: promote the first non-ad player iframe to top-level with Referer
-                        if (!preferImagesOnly && !promotedIframe && view != null) {
+                        if (!preferImagesOnly && !promotedIframe.get() && view != null) {
                             view.evaluateJavascript(jsFindIframes) { raw ->
-                                if (!cont.isActive || promotedIframe) return@evaluateJavascript
+                                if (!cont.isActive || promotedIframe.get()) return@evaluateJavascript
                                 val frames = runCatching {
                                     val jsonStr = JSONTokener(raw).nextValue()?.toString() ?: "[]"
                                     val arr = JSONArray(jsonStr)
@@ -1250,8 +1299,8 @@ class MediaFallback(private val context: Context) {
                                     val playerUrl = frames.first()
                                     val iframeHost = runCatching { Uri.parse(playerUrl).host?.lowercase() }.getOrNull()
                                     if (iframeHost != null && iframeHost != pageHost && intercepted.isEmpty()) {
-                                        promotedIframe = true
-                                        currentLoadedUrl = playerUrl
+                                        promotedIframe.set(true)
+                                        currentLoadedUrl.set(playerUrl)
                                         finishTimeMs = System.currentTimeMillis()
                                         view.loadUrl(playerUrl, mapOf("Referer" to pageUrl))
                                     }
