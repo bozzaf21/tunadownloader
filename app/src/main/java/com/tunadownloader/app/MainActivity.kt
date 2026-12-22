@@ -558,7 +558,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (!url.isNullOrBlank()) currentPageUrl.set(url)
                 view?.evaluateJavascript(jsHook, null)
-                super.onPageFinished(view, url, favicon)
+                super.onPageFinished(view, url)
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
