@@ -30,10 +30,16 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Shared download state observed by MainActivity; survives the activity being closed. */
+data class InteractiveSniffRequest(
+    val pageUrl: String,
+    val isPrivate: Boolean
+)
+
 object DownloadState {
     val progress = MutableLiveData(0)
     val status = MutableLiveData<String?>(null)
     val busy = MutableLiveData(false)
+    val interactiveSniff = MutableLiveData<InteractiveSniffRequest?>(null)
     val running = AtomicBoolean(false)
 }
 
@@ -48,6 +54,7 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val url = intent?.getStringExtra(EXTRA_URL)
         val isPrivate = intent?.getBooleanExtra(EXTRA_PRIVATE, false) ?: false
+        val directStreamUrl = intent?.getStringExtra(EXTRA_STREAM_URL)
         if (url == null || !DownloadState.running.compareAndSet(false, true)) {
             if (!DownloadState.running.get()) stopSelf(startId)
             return START_NOT_STICKY
@@ -64,7 +71,19 @@ class DownloadService : Service() {
 
         scope.launch {
             try {
-                runDownload(url, isPrivate)
+                if (!directStreamUrl.isNullOrBlank()) {
+                    runDirectSniffedStream(
+                        pageUrl = url,
+                        streamUrl = directStreamUrl,
+                        referer = intent.getStringExtra(EXTRA_REFERER),
+                        origin = intent.getStringExtra(EXTRA_ORIGIN),
+                        userAgent = intent.getStringExtra(EXTRA_USER_AGENT),
+                        cookieHeader = intent.getStringExtra(EXTRA_COOKIE),
+                        isPrivate = isPrivate
+                    )
+                } else {
+                    runDownload(url, isPrivate)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -153,6 +172,69 @@ class DownloadService : Service() {
         val names = files.take(3).joinToString(", ") { it.name } + if (files.size > 3) " (+${files.size - 3})" else ""
         val summary = note ?: "Đã tải xong ${files.size} file ($names, ${formatSize(total)}) vào $destLabel\n[$branch] $resolvedUrl"
         finish(summary, done = true)
+    }
+
+    private suspend fun runDirectSniffedStream(
+        pageUrl: String,
+        streamUrl: String,
+        referer: String?,
+        origin: String?,
+        userAgent: String?,
+        cookieHeader: String?,
+        isPrivate: Boolean
+    ) {
+        runCatching { FFmpeg.getInstance().init(applicationContext) }
+        val downloadDir = if (isPrivate) {
+            File(filesDir, "private_media")
+        } else {
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "SocialDownloader"
+            )
+        }
+        val destLabel = if (isPrivate) "Kho riêng" else "Downloads/SocialDownloader"
+        if (!downloadDir.exists()) downloadDir.mkdirs()
+
+        val outBase = "video_${System.currentTimeMillis()}"
+        val ref = referer ?: pageUrl
+        val orig = origin ?: originFromUrl(ref) ?: originFromUrl(pageUrl)
+        val ua = userAgent ?: MediaFallback.DEFAULT_USER_AGENT
+        val tempCookie = resolveDomainCookieFile(streamUrl) ?: createTempCookieFile(streamUrl, cookieHeader)
+        val deleteTemp = tempCookie != null && tempCookie.parentFile == cacheDir
+        val tail = ArrayDeque<String>()
+        try {
+            report(0, "Đã bắt được stream tương tác! Đang tải...")
+            val req = YoutubeDLRequest(streamUrl).apply {
+                addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
+                addOption("-f", VIDEO_FORMAT_SPEC)
+                addOption("--merge-output-format", "mp4")
+                addOption("--remux-video", "mp4")
+                addOption("--fixup", "force")
+                if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+                    addOption("--no-hls-use-mpegts")
+                }
+                addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
+                addOption("-N", "8")
+                applySessionHeaders(this, streamUrl, ref, orig, ua, tempCookie)
+            }
+            YoutubeDL.getInstance().execute(req) { progress, eta, line ->
+                pushTail(tail, line)
+                if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải video: ${progress.toInt()}% (còn ${eta}s)")
+            }
+            finalizeAndFinish(downloadDir, outBase, isPrivate, destLabel, "interactive-webview", pageUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            finish(
+                buildString {
+                    append("Tải stream tương tác thất bại: ${e.message}")
+                    append("\nStream: ${streamUrl.take(120)} | Referer: $ref")
+                    if (tail.isNotEmpty()) append("\n${tail.joinToString("\n")}")
+                }
+            )
+        } finally {
+            if (deleteTemp) runCatching { tempCookie?.delete() }
+        }
     }
 
     private suspend fun runDownload(rawUrl: String, isPrivate: Boolean) {
@@ -452,6 +534,10 @@ class DownloadService : Service() {
                 if (diagTail.isNotBlank()) append("\n$diagTail")
             }
             finish(msg)
+            // Offer Interactive WebView Dialog (1DM / Coc Coc style) when headless sniffer finds no stream
+            if (fallback.needsInteractive && streamUrl == null) {
+                DownloadState.interactiveSniff.postValue(InteractiveSniffRequest(url, isPrivate))
+            }
         } finally {
             if (shouldDeleteTempCookie) {
                 runCatching { tempStreamCookieFile?.delete() }
@@ -656,6 +742,11 @@ class DownloadService : Service() {
     companion object {
         const val EXTRA_URL = "url"
         const val EXTRA_PRIVATE = "private"
+        const val EXTRA_STREAM_URL = "stream_url"
+        const val EXTRA_REFERER = "referer"
+        const val EXTRA_ORIGIN = "origin"
+        const val EXTRA_USER_AGENT = "user_agent"
+        const val EXTRA_COOKIE = "cookie"
         private const val VIDEO_FORMAT_SPEC = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b/bv"
         private const val MIN_VIDEO_BYTES = 50L * 1024L
         private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp")

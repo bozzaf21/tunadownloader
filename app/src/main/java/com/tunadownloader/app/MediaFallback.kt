@@ -5,12 +5,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -48,7 +51,8 @@ data class FallbackResult(
     val branch: String = "fallback",
     val resolvedUrl: String? = null,
     val allowImageOutput: Boolean = true,
-    val trace: String? = null
+    val trace: String? = null,
+    val needsInteractive: Boolean = false
 )
 
 private data class SniffOutcome(
@@ -58,7 +62,8 @@ private data class SniffOutcome(
     val origin: String? = null,
     val userAgent: String? = null,
     val drmHint: String? = null,
-    val trace: String? = null
+    val trace: String? = null,
+    val needsInteractive: Boolean = false
 )
 
 /**
@@ -646,7 +651,13 @@ class MediaFallback(private val context: Context) {
             }
         }
 
-        return FallbackResult(drmHint = htmlDrm, resolvedUrl = pageUrl, allowImageOutput = allowImageOutput, trace = sniff.trace)
+        return FallbackResult(
+            drmHint = htmlDrm,
+            resolvedUrl = pageUrl,
+            allowImageOutput = allowImageOutput,
+            trace = sniff.trace,
+            needsInteractive = sniff.needsInteractive && !allowImageOutput
+        )
     }
 
     /** Downloads a single direct media URL with forwarded session headers, magic-byte validation, and atomic rename. */
@@ -894,96 +905,122 @@ class MediaFallback(private val context: Context) {
     private suspend fun extractViaWebView(
         pageUrl: String,
         allowImageOutput: Boolean = true,
-        maxWaitAfterFinishMs: Long = 5_500L,
-        totalTimeoutMs: Long = 20_000L
+        maxWaitAfterFinishMs: Long = 6_500L,
+        totalTimeoutMs: Long = 12_000L
     ): SniffOutcome = withContext(Dispatchers.Main) {
-        withTimeoutOrNull(totalTimeoutMs) {
-            suspendCancellableCoroutine { cont ->
-                val hostGroup = hostViewRef?.get()
-                val webView = WebView(hostGroup?.context ?: context).apply {
-                    visibility = View.INVISIBLE // Avoid View.GONE so embedded JS players still initialize
-                    alpha = 0f
-                    layoutParams = ViewGroup.LayoutParams(360, 640)
-                    if (hostGroup == null) {
-                        measure(
-                            View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                            View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY)
-                        )
-                        layout(0, 0, 360, 640)
-                    }
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    settings.javaScriptCanOpenWindowsAutomatically = false
-                    settings.userAgentString = (settings.userAgentString ?: DEFAULT_USER_AGENT)
-                        .replace("; wv", "")
-                }
-                if (hostGroup != null) {
-                    runCatching { hostGroup.addView(webView) }
-                }
-                val cm = CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-                cm.setAcceptThirdPartyCookies(webView, true)
+        // Shared diagnostic state so trace is NEVER lost on timeout or exception
+        val totalRequests = AtomicInteger(0)
+        val interceptedCount = AtomicInteger(0)
+        val foundIframes = CopyOnWriteArrayList<String>()
+        val seenHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val errors = CopyOnWriteArrayList<String>()
+        val lastTitle = AtomicReference("")
+        val currentLoadedUrl = AtomicReference(pageUrl)
+        val pageHost = runCatching { URL(pageUrl).host?.lowercase() }.getOrNull()
 
-                val intercepted = CopyOnWriteArrayList<MediaCandidate>()
-                val capturedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
-                val seenHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-                val foundIframes = CopyOnWriteArrayList<String>()
-                val totalRequests = AtomicInteger(0)
-                val pageHost = runCatching { URL(pageUrl).host?.lowercase() }.getOrNull()
-                val currentLoadedUrl = AtomicReference(pageUrl)
-                val promotedIframe = AtomicBoolean(false)
-                val lastTitle = AtomicReference("")
-                val handler = Handler(Looper.getMainLooper())
-                val ua = webView.settings.userAgentString ?: DEFAULT_USER_AGENT
+        fun isCloudflareTitle(t: String): Boolean =
+            t.contains("just a moment", true) ||
+                t.contains("attention required", true) ||
+                t.contains("cloudflare", true)
 
-                // Register JS bridge so XHR/fetch hooks can report disguised #EXTM3U playlists (.txt/.png/no ext)
-                webView.addJavascriptInterface(object {
-                    @JavascriptInterface
-                    fun onStreamFound(streamUrl: String?) {
-                        val norm = normalizeMediaUrl(streamUrl) ?: return
-                        if (isAdOrTrackerUrl(norm) || isImageOrThumbnailUrl(norm)) return
-                        val ref = currentLoadedUrl.get()
-                        capturedHeaders.putIfAbsent(
-                            norm,
-                            mapOf(
-                                "Referer" to ref,
-                                "Origin" to (originFromUrl(ref).orEmpty()),
-                                "User-Agent" to ua
+        fun buildDiagnosticTrace(jsCount: Int = 0, topUrl: String? = null, ref: String? = null, note: String? = null): String {
+            val titleVal = lastTitle.get()
+            val cfHint = if (isCloudflareTitle(titleVal)) " [Cloudflare]" else ""
+            val thirdParty = seenHosts.filter { it != pageHost }.take(5).joinToString(",")
+            val iframeLog = foundIframes.take(2).joinToString(", ") { it.take(80) }
+            val errLog = errors.take(2).joinToString("; ")
+            return buildString {
+                append("Sniffer: title='${titleVal.take(40)}'$cfHint, reqs=${totalRequests.get()}, intercepted=${interceptedCount.get()}, js=$jsCount, iframes=${foundIframes.size}, hosts=[$thirdParty]")
+                if (!note.isNullOrBlank()) append(" ($note)")
+                if (iframeLog.isNotBlank()) append("\niframes=[$iframeLog]")
+                if (errLog.isNotBlank()) append("\nerr=[$errLog]")
+                if (topUrl != null) append("\ntop=${topUrl.take(100)}, referer=${ref ?: currentLoadedUrl.get()}")
+            }
+        }
+
+        val outcome = runCatching {
+            withTimeoutOrNull(totalTimeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    val hostGroup = hostViewRef?.get()
+                    val webView = WebView(hostGroup?.context ?: context).apply {
+                        visibility = View.INVISIBLE // Avoid View.GONE so embedded JS players still initialize
+                        alpha = 0f
+                        layoutParams = ViewGroup.LayoutParams(360, 640)
+                        if (hostGroup == null) {
+                            measure(
+                                View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY)
                             )
-                        )
-                        intercepted.add(
-                            MediaCandidate(
-                                url = norm,
-                                contentType = "application/vnd.apple.mpegurl",
-                                source = "extm3u-hook",
-                                score = 105
+                            layout(0, 0, 360, 640)
+                        }
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.javaScriptCanOpenWindowsAutomatically = false
+                        settings.userAgentString = (settings.userAgentString ?: DEFAULT_USER_AGENT)
+                            .replace("; wv", "")
+                    }
+                    if (hostGroup != null) {
+                        runCatching { hostGroup.addView(webView) }.onFailure { errors.add("addView:${it.message}") }
+                    }
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(webView, true)
+
+                    val intercepted = CopyOnWriteArrayList<MediaCandidate>()
+                    val capturedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+                    val promotedIframe = AtomicBoolean(false)
+                    val handler = Handler(Looper.getMainLooper())
+                    val ua = webView.settings.userAgentString ?: DEFAULT_USER_AGENT
+
+                    // Register JS bridge so XHR/fetch hooks can report disguised #EXTM3U playlists (.txt/.png/no ext)
+                    webView.addJavascriptInterface(object {
+                        @JavascriptInterface
+                        fun onStreamFound(streamUrl: String?) {
+                            val norm = normalizeMediaUrl(streamUrl) ?: return
+                            if (isAdOrTrackerUrl(norm) || isImageOrThumbnailUrl(norm)) return
+                            val ref = currentLoadedUrl.get()
+                            capturedHeaders.putIfAbsent(
+                                norm,
+                                mapOf(
+                                    "Referer" to ref,
+                                    "Origin" to (originFromUrl(ref).orEmpty()),
+                                    "User-Agent" to ua
+                                )
                             )
-                        )
-                    }
-                }, "AndroidSniffer")
+                            intercepted.add(
+                                MediaCandidate(
+                                    url = norm,
+                                    contentType = "application/vnd.apple.mpegurl",
+                                    source = "extm3u-hook",
+                                    score = 105
+                                )
+                            )
+                            interceptedCount.incrementAndGet()
+                        }
+                    }, "AndroidSniffer")
 
-                val detachAndDestroy = {
-                    runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
-                    runCatching { webView.stopLoading() }
-                    runCatching { webView.destroy() }
-                }
-
-                val cleanupAndResume = { result: SniffOutcome ->
-                    if (cont.isActive) {
-                        handler.removeCallbacksAndMessages(null)
-                        detachAndDestroy()
-                        cont.resume(result)
+                    val detachAndDestroy = {
+                        runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+                        runCatching { webView.stopLoading() }
+                        runCatching { webView.destroy() }
                     }
-                }
 
-                cont.invokeOnCancellation {
-                    handler.post {
-                        handler.removeCallbacksAndMessages(null)
-                        detachAndDestroy()
+                    val cleanupAndResume = { result: SniffOutcome ->
+                        if (cont.isActive) {
+                            handler.removeCallbacksAndMessages(null)
+                            detachAndDestroy()
+                            cont.resume(result)
+                        }
                     }
-                }
+
+                    cont.invokeOnCancellation {
+                        handler.post {
+                            handler.removeCallbacksAndMessages(null)
+                            detachAndDestroy()
+                        }
+                    }
 
                 val preferImagesOnly = pageUrl.contains("facebook.com", ignoreCase = true) ||
                     pageUrl.contains("fb.com", ignoreCase = true) ||
@@ -1192,14 +1229,13 @@ class MediaFallback(private val context: Context) {
                     val ref = reqHeaders["Referer"] ?: reqHeaders["Origin"] ?: activeUrl
                     val orig = reqHeaders["Origin"] ?: originFromUrl(ref) ?: originFromUrl(pageUrl)
                     val cookies = reqHeaders["Cookie"] ?: topUrl?.let { cm.getCookie(it) } ?: cm.getCookie(activeUrl) ?: cm.getCookie(pageUrl)
-                    val thirdParty = seenHosts.filter { it != pageHost }.take(5).joinToString(",")
-                    val iframeLog = foundIframes.take(2).joinToString(", ") { it.take(80) }
-                    val cfHint = if (titleVal.contains("just a moment", true) || titleVal.contains("cloudflare", true)) " [Cloudflare?]" else ""
-                    val trace = buildString {
-                        append("WebView Sniffer: title='${titleVal.take(40)}'$cfHint, reqs=${totalRequests.get()}, intercepted=${intercepted.size}, js=${jsUrls.size}, hosts=[$thirdParty]")
-                        if (iframeLog.isNotBlank()) append("\niframes=[$iframeLog]")
-                        if (topUrl != null) append("\ntop=${topUrl.take(100)}, referer=$ref")
-                    }
+                    val noStreamFound = ranked.none { it.score >= 25 && !isImageOrThumbnailUrl(it.url) }
+                    val trace = buildDiagnosticTrace(
+                        jsCount = jsUrls.size,
+                        topUrl = topUrl,
+                        ref = ref,
+                        note = if (isCloudflareTitle(titleVal)) "cloudflare" else null
+                    )
                     cleanupAndResume(
                         SniffOutcome(
                             candidates = ranked,
@@ -1208,7 +1244,8 @@ class MediaFallback(private val context: Context) {
                             origin = orig,
                             userAgent = reqHeaders["User-Agent"] ?: ua,
                             drmHint = detectDrmHint(jsDrm),
-                            trace = trace
+                            trace = trace,
+                            needsInteractive = noStreamFound && !preferImagesOnly
                         )
                     )
                 }
@@ -1251,10 +1288,32 @@ class MediaFallback(private val context: Context) {
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
-                        val targetHost = request?.url?.host?.lowercase().orEmpty()
+                        // Never block sub-frame (iframe) loads — embedded players live on third-party domains
+                        if (request?.isForMainFrame != true) return false
+                        val targetHost = request.url?.host?.lowercase().orEmpty()
                         val allowedHost = runCatching { Uri.parse(currentLoadedUrl.get()).host?.lowercase().orEmpty() }.getOrDefault("")
-                        // Block ad popups/redirects away from the active page or promoted player iframe
                         return allowedHost.isNotBlank() && targetHost.isNotBlank() && !targetHost.endsWith(allowedHost)
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        val scope = if (request?.isForMainFrame == true) "main" else "sub"
+                        val host = request?.url?.host.orEmpty()
+                        errors.add("$scope:${error?.errorCode}($host)")
+                        super.onReceivedError(view, request, error)
+                    }
+
+                    override fun onReceivedSslError(
+                        view: WebView?,
+                        handler: SslErrorHandler?,
+                        error: SslError?
+                    ) {
+                        val host = runCatching { Uri.parse(error?.url).host }.getOrNull().orEmpty()
+                        errors.add("ssl:${error?.primaryError}($host)")
+                        super.onReceivedSslError(view, handler, error)
                     }
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -1272,8 +1331,22 @@ class MediaFallback(private val context: Context) {
                             request.url?.host?.lowercase()?.let { seenHosts.add(it) }
                             val headers = request.requestHeaders.orEmpty()
                             val accept = headers["Accept"].orEmpty()
-                            if (isVideoStreamUrl(reqUrl, accept) && !isImageOrThumbnailUrl(reqUrl)) {
-                                intercepted.add(MediaCandidate(reqUrl, contentType = accept, source = "intercept"))
+                            val looksDisguisedHls = !isAdOrTrackerUrl(reqUrl) &&
+                                !isImageOrThumbnailUrl(reqUrl) &&
+                                (reqUrl.contains("/hls/", true) ||
+                                    reqUrl.contains("/manifest", true) ||
+                                    reqUrl.contains("/playlist", true) ||
+                                    reqUrl.contains("/master", true))
+                            if ((isVideoStreamUrl(reqUrl, accept) || looksDisguisedHls) && !isImageOrThumbnailUrl(reqUrl)) {
+                                intercepted.add(
+                                    MediaCandidate(
+                                        reqUrl,
+                                        contentType = if (looksDisguisedHls && accept.isBlank()) "application/vnd.apple.mpegurl" else accept,
+                                        source = "intercept",
+                                        score = if (looksDisguisedHls && !isVideoStreamUrl(reqUrl, accept)) 75 else scoreMediaCandidate(reqUrl, accept)
+                                    )
+                                )
+                                interceptedCount.incrementAndGet()
                                 capturedHeaders[normalizeMediaUrl(reqUrl) ?: reqUrl] = headers
                             }
                         }
@@ -1321,9 +1394,17 @@ class MediaFallback(private val context: Context) {
                         cm.setCookie("https://$host", "accessAgeDisclaimerPH=1; path=/")
                     }
                 }
-                webView.loadUrl(pageUrl)
+                    webView.loadUrl(pageUrl)
+                }
             }
-        } ?: SniffOutcome()
+        }.onFailure {
+            errors.add("exc:${it.javaClass.simpleName}:${it.message}")
+        }.getOrNull()
+
+        outcome ?: SniffOutcome(
+            trace = buildDiagnosticTrace(note = "timeout"),
+            needsInteractive = true
+        )
     }
 
     private fun fetchText(

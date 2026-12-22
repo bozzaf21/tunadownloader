@@ -17,8 +17,11 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -93,6 +96,12 @@ class MainActivity : AppCompatActivity() {
         DownloadState.progress.observe(this) { progressBar.progress = it }
         DownloadState.status.observe(this) { if (it != null) tvStatus.text = it }
         DownloadState.busy.observe(this) { btnDownload.isEnabled = it != true }
+        DownloadState.interactiveSniff.observe(this) { req ->
+            if (req != null) {
+                DownloadState.interactiveSniff.value = null
+                showInteractiveSniffDialog(req)
+            }
+        }
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -447,6 +456,148 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Hủy", null)
             .show()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun showInteractiveSniffDialog(req: InteractiveSniffRequest) {
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
+        var captured = false
+        val currentPageUrl = java.util.concurrent.atomic.AtomicReference(req.pageUrl)
+        val cm = CookieManager.getInstance()
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.userAgentString = (settings.userAgentString ?: MediaFallback.DEFAULT_USER_AGENT)
+                .replace("; wv", "")
+            webChromeClient = WebChromeClient()
+        }
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+
+        val ua = webView.settings.userAgentString ?: MediaFallback.DEFAULT_USER_AGENT
+        val startWithCaptured = { streamUrl: String, referer: String?, origin: String? ->
+            runOnUiThread {
+                if (captured) return@runOnUiThread
+                captured = true
+                val cookie = cm.getCookie(streamUrl) ?: cm.getCookie(currentPageUrl.get())
+                dialog.dismiss()
+                tvStatus.text = "Đã bắt stream! Đang chuyển sang yt-dlp tải..."
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, DownloadService::class.java)
+                        .putExtra(DownloadService.EXTRA_URL, req.pageUrl)
+                        .putExtra(DownloadService.EXTRA_PRIVATE, req.isPrivate)
+                        .putExtra(DownloadService.EXTRA_STREAM_URL, streamUrl)
+                        .putExtra(DownloadService.EXTRA_REFERER, referer ?: currentPageUrl.get())
+                        .putExtra(DownloadService.EXTRA_ORIGIN, origin ?: originFromUrl(referer ?: currentPageUrl.get()))
+                        .putExtra(DownloadService.EXTRA_USER_AGENT, ua)
+                        .putExtra(DownloadService.EXTRA_COOKIE, cookie)
+                )
+            }
+        }
+
+        val jsHook = """
+            (function() {
+                if (window.__tunaInteractiveHook) return;
+                window.__tunaInteractiveHook = true;
+                var origOpen = XMLHttpRequest.prototype.open;
+                XMLHttpRequest.prototype.open = function(m, u) {
+                    this._u = u;
+                    this.addEventListener('load', function() {
+                        try {
+                            if (typeof this.responseText === 'string' && this.responseText.trim().indexOf('#EXTM3U') === 0) {
+                                AndroidInteractive.onStream(this.responseURL || this._u);
+                            }
+                        } catch (e) {}
+                    });
+                    return origOpen.apply(this, arguments);
+                };
+                var origFetch = window.fetch;
+                window.fetch = function() {
+                    return origFetch.apply(this, arguments).then(function(res) {
+                        try {
+                            res.clone().text().then(function(t) {
+                                if (t && t.trim().indexOf('#EXTM3U') === 0) AndroidInteractive.onStream(res.url);
+                            }).catch(function() {});
+                        } catch (e) {}
+                        return res;
+                    });
+                };
+            })();
+        """.trimIndent()
+
+        webView.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun onStream(url: String?) {
+                val norm = normalizeMediaUrl(url) ?: return
+                if (!isAdOrTrackerUrl(norm) && !isImageOrThumbnailUrl(norm)) {
+                    startWithCaptured(norm, currentPageUrl.get(), originFromUrl(currentPageUrl.get()))
+                }
+            }
+        }, "AndroidInteractive")
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                if (request?.isForMainFrame != true) return false
+                val targetHost = request.url?.host?.lowercase().orEmpty()
+                val allowedHost = runCatching { Uri.parse(currentPageUrl.get()).host?.lowercase().orEmpty() }.getOrDefault("")
+                return allowedHost.isNotBlank() && targetHost.isNotBlank() && !targetHost.endsWith(allowedHost)
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                if (!url.isNullOrBlank()) currentPageUrl.set(url)
+                view?.evaluateJavascript(jsHook, null)
+                super.onPageStarted(view, url, favicon)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (!url.isNullOrBlank()) currentPageUrl.set(url)
+                view?.evaluateJavascript(jsHook, null)
+                super.onPageFinished(view, url, favicon)
+            }
+
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val reqUrl = request?.url?.toString()
+                if (reqUrl != null && !captured && !isAdOrTrackerUrl(reqUrl) && !isImageOrThumbnailUrl(reqUrl)) {
+                    val headers = request.requestHeaders.orEmpty()
+                    val accept = headers["Accept"].orEmpty()
+                    val looksHls = reqUrl.contains("/hls/", true) ||
+                        reqUrl.contains("/manifest", true) ||
+                        reqUrl.contains("/playlist", true) ||
+                        reqUrl.contains("/master", true)
+                    if (isVideoStreamUrl(reqUrl, accept) || looksHls) {
+                        val ref = headers["Referer"] ?: headers["Origin"] ?: currentPageUrl.get()
+                        startWithCaptured(reqUrl, ref, headers["Origin"] ?: originFromUrl(ref))
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+        }
+
+        val hint = TextView(this).apply {
+            text = "Vượt Cloudflare hoặc bấm Play video — app sẽ tự bắt link và tải!"
+            setPadding(24, 16, 24, 16)
+        }
+        val closeBtn = Button(this).apply {
+            text = "Đóng"
+            setOnClickListener { dialog.dismiss() }
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            addView(hint)
+            addView(webView)
+            addView(closeBtn)
+        }
+        dialog.setContentView(container)
+        dialog.setOnDismissListener { webView.destroy() }
+        dialog.show()
+        webView.loadUrl(req.pageUrl)
     }
 
     private fun startDownload(url: String, isPrivate: Boolean = cbPrivate.isChecked) {
