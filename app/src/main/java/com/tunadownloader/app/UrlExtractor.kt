@@ -11,7 +11,34 @@ private val EMBED_IMAGE_REGEX = Regex("""class=["']EmbeddedMediaImage["'][^>]+sr
 private val JSON_LD_SCRIPT_REGEX = Regex("""<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
 private val CONTENT_URL_REGEX = Regex(""""contentUrl"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
 private val IG_SHORTCODE_REGEX = Regex("""instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+private val X_STATUS_REGEX = Regex("""(?:x\.com|twitter\.com)/([^/\s?#]+)/status/(\d+)""", RegexOption.IGNORE_CASE)
+private val X_PHOTO_REGEX = Regex("""(?:x\.com|twitter\.com)/[^/\s?#]+/status/\d+/photo/\d+""", RegexOption.IGNORE_CASE)
+private val PINTEREST_PIN_REGEX = Regex("""pinterest\.[a-z.]+/pin/(\d+)""", RegexOption.IGNORE_CASE)
+private val PINTEREST_BOARD_REGEX = Regex("""pinterest\.[a-z.]+/([^/\s?#]+)/([^/\s?#]+)""", RegexOption.IGNORE_CASE)
+private val PINTEREST_SIZE_PATH_REGEX = Regex("""/\d+x/""")
+private val PINTEREST_RELAY_SCRIPT_REGEX = Regex(
+    """<script[^>]+(?:data-relay-response=["']true["']|id=["']__PWS_INITIAL_PROPS__["'])[^>]*>(.*?)</script>""",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+)
+private val VIDEO_TAG_SRC_REGEX = Regex("""<(?:video|source)[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 private const val IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+data class PinterestMediaResult(
+    val mediaUrls: List<String> = emptyList(),
+    val isVideo: Boolean = false,
+    val source: String = "pinterest-json"
+)
+
+data class TikWmResult(
+    val videoUrl: String? = null,
+    val imageUrls: List<String> = emptyList()
+)
+
+data class TweetStatusRef(
+    val username: String,
+    val tweetId: String,
+    val isPhotoUrl: Boolean
+)
 
 data class MediaCandidate(
     val url: String,
@@ -74,6 +101,136 @@ fun cookiesToNetscape(cookieHeader: String, domain: String = ".instagram.com"): 
     return sb.toString()
 }
 
+/** Maps a target URL to the exact cookie filename allowed for its domain (prevents cross-domain cookie leakage). */
+fun resolveCookieFileNameForUrl(url: String): String? {
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return null
+    return when {
+        host == "instagram.com" || host.endsWith(".instagram.com") -> "ig_cookies.txt"
+        host == "facebook.com" || host.endsWith(".facebook.com") || host == "fb.com" || host.endsWith(".fb.com") -> "fb_cookies.txt"
+        host == "tiktok.com" || host.endsWith(".tiktok.com") -> "tiktok_cookies.txt"
+        host == "x.com" || host.endsWith(".x.com") || host == "twitter.com" || host.endsWith(".twitter.com") -> "x_cookies.txt"
+        else -> null
+    }
+}
+
+/** Returns a Netscape cookie domain for a URL host, e.g. ".example.com". */
+fun cookieDomainFromUrl(url: String): String? {
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull()?.trimStart('.') ?: return null
+    return if (host.isNotBlank()) ".$host" else null
+}
+
+/** Cleans tracking query params from TikTok URLs while keeping canonical /@user/video/{id} path. */
+fun cleanTikTokUrl(url: String): String {
+    return runCatching {
+        val uri = URI(url)
+        val host = uri.host?.lowercase() ?: return@runCatching url
+        if (!host.contains("tiktok.com")) return@runCatching url
+        val path = uri.rawPath.orEmpty().trimEnd('/')
+        if (path.isBlank()) url else "${uri.scheme ?: "https"}://${uri.host}$path"
+    }.getOrDefault(url)
+}
+
+/** Returns true if the URL is a TikTok short redirect link or video/photo page. */
+fun isTikTokUrl(url: String): Boolean {
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+    return host == "tiktok.com" || host.endsWith(".tiktok.com")
+}
+
+/** Extracts X/Twitter username, tweet ID, and whether the URL explicitly targets a photo (/photo/1). */
+fun extractTweetStatusRef(url: String): TweetStatusRef? {
+    val match = X_STATUS_REGEX.find(url) ?: return null
+    val username = match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
+    val tweetId = match.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() } ?: return null
+    return TweetStatusRef(username = username, tweetId = tweetId, isPhotoUrl = X_PHOTO_REGEX.containsMatchIn(url))
+}
+
+/** Normalizes a Twitter/X media image URL to request original resolution (name=orig). */
+fun normalizeTwitterImageUrl(url: String): String {
+    val normalized = normalizeMediaUrl(url) ?: return url
+    if (!normalized.contains("pbs.twimg.com/media/", ignoreCase = true)) return normalized
+    return if (normalized.contains("name=")) {
+        normalized.replace(Regex("""([?&]name=)[^&]+"""), "$1orig")
+    } else if (normalized.contains("?")) {
+        "$normalized&name=orig"
+    } else {
+        "$normalized?name=orig"
+    }
+}
+
+/** Returns true for Pinterest Pin/Board/short URLs. */
+fun isPinterestUrl(url: String): Boolean {
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+    return host == "pin.it" || host.contains("pinterest.")
+}
+
+/** Extracts numeric Pin ID from a resolved Pinterest URL, or null for boards/other pages. */
+fun extractPinterestPinId(url: String): String? =
+    PINTEREST_PIN_REGEX.find(url)?.groupValues?.getOrNull(1)
+
+/** Returns true if a resolved Pinterest URL looks like a board page (/{username}/{board}/). */
+fun isPinterestBoardUrl(url: String): Boolean {
+    if (!isPinterestUrl(url) || extractPinterestPinId(url) != null) return false
+    val match = PINTEREST_BOARD_REGEX.find(url) ?: return false
+    val first = match.groupValues[1].lowercase()
+    return first !in setOf("pin", "search", "ideas", "today", "settings", "business")
+}
+
+/** Upgrades a Pinterest image URL from /\d+x/ to /originals/; leaves already-original or non-pinimg URLs unchanged. */
+fun upgradePinterestImageUrl(url: String): String {
+    val normalized = normalizeMediaUrl(url) ?: return url
+    if (!normalized.contains("i.pinimg.com/", ignoreCase = true)) return normalized
+    if (normalized.contains("/originals/", ignoreCase = true)) return normalized
+    return PINTEREST_SIZE_PATH_REGEX.replaceFirst(normalized, "/originals/")
+}
+
+/**
+ * Extracts Pinterest script JSON blocks scoped strictly to [pinId] (when present),
+ * avoiding full-page HTML regex that leaks related/recommended Pin .m3u8 links.
+ */
+fun extractPinterestScriptJsonBlocks(html: String, pinId: String?): List<String> {
+    val blocks = mutableListOf<String>()
+    PINTEREST_RELAY_SCRIPT_REGEX.findAll(html).forEach { m ->
+        val raw = m.groupValues[1].trim()
+        if (!raw.startsWith("{") && !raw.startsWith("[")) return@forEach
+        if (pinId != null && !raw.contains(pinId)) return@forEach
+        blocks.add(raw)
+    }
+    return blocks
+}
+
+/** Parses photo URLs from an FxTwitter API JSON response (normalized to name=orig). */
+fun parseFxTwitterPhotosFromJson(jsonText: String): List<String> {
+    val urls = linkedSetOf<String>()
+    val regex = Regex(""""url"\s*:\s*"(https?:\\?/\\?/pbs\.twimg\.com\\?/media\\?/[^"]+)"""")
+    regex.findAll(jsonText).forEach { m ->
+        normalizeMediaUrl(m.groupValues[1])?.let { urls.add(normalizeTwitterImageUrl(it)) }
+    }
+    return urls.toList()
+}
+
+/** Parses TikWM API JSON response for no-watermark MP4 video or slideshow images. */
+fun parseTikWmResponse(jsonText: String): TikWmResult {
+    val images = linkedSetOf<String>()
+    val imagesBlock = Regex(""""images"\s*:\s*\[([^\]]*)\]""").find(jsonText)?.groupValues?.getOrNull(1)
+    if (!imagesBlock.isNullOrBlank()) {
+        Regex(""""(https?:\\?/\\?/[^"]+)"""").findAll(imagesBlock).forEach { m ->
+            normalizeMediaUrl(m.groupValues[1])?.let { images.add(it) }
+        }
+    }
+    val playUrl = Regex(""""(?:hdplay|play)"\s*:\s*"(https?:\\?/\\?/[^"]+)"""").find(jsonText)
+        ?.groupValues?.getOrNull(1)?.let { normalizeMediaUrl(it) }
+    return TikWmResult(videoUrl = playUrl, imageUrls = images.toList())
+}
+
+/** Returns true if the URL looks like a static image or WordPress upload thumbnail (to skip in video-only mode). */
+fun isImageOrThumbnailUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    val path = lower.substringBefore('?').substringBefore('#')
+    if (IMAGE_EXTENSIONS.any { path.endsWith(it) || lower.contains("$it?") }) return true
+    if (lower.contains("/wp-content/uploads/") && !VIDEO_EXTENSIONS.any { path.endsWith(it) || lower.contains("$it?") }) return true
+    return false
+}
+
 /** Extracts a specific cookie value (e.g. csrftoken) from an HTTP Cookie header string. */
 fun extractCookieValue(cookieHeader: String?, name: String): String? {
     if (cookieHeader.isNullOrBlank()) return null
@@ -132,15 +289,25 @@ fun extractMediaUrlFromHtml(html: String): String? =
     extractAllMediaUrlsFromHtml(html).firstOrNull()
 
 /** Extracts all video or image URLs from HTML metadata, JSON-LD VideoObject, or Instagram embed markup. */
-fun extractAllMediaUrlsFromHtml(html: String): List<String> {
+fun extractAllMediaUrlsFromHtml(html: String, allowImageOutput: Boolean = true): List<String> {
     val videoUrls = linkedSetOf<String>()
     OG_VIDEO_REGEX.findAll(html).forEach { m ->
         normalizeMediaUrl(m.groupValues.getOrNull(1))?.let { videoUrls.add(it) }
     }
     extractJsonLdMediaUrls(html).forEach { videoUrls.add(it) }
-    if (videoUrls.isNotEmpty()) {
-        return rankMediaCandidates(videoUrls.map { MediaCandidate(it) }).map { it.url }
+    VIDEO_TAG_SRC_REGEX.findAll(html).forEach { m ->
+        normalizeMediaUrl(m.groupValues.getOrNull(1))?.let {
+            if (!isImageOrThumbnailUrl(it)) videoUrls.add(it)
+        }
     }
+    if (videoUrls.isNotEmpty()) {
+        val filtered = if (allowImageOutput) videoUrls else videoUrls.filterNot { isImageOrThumbnailUrl(it) }
+        if (filtered.isNotEmpty()) {
+            return rankMediaCandidates(filtered.map { MediaCandidate(it) }).map { it.url }
+        }
+    }
+
+    if (!allowImageOutput) return emptyList()
 
     val urls = linkedSetOf<String>()
     EMBED_IMAGE_REGEX.findAll(html).forEach { m ->
@@ -268,7 +435,7 @@ fun selectBestVideoStreamUrl(urls: List<String>): String? {
         ?.url
 }
 
-/** Detects DRM signals in URLs, manifests, or yt-dlp logs and returns a concise user hint, or null. */
+/** Detects genuine DRM signals (never misclassifying HTTP 400/403 or bot-blocks as DRM). */
 fun detectDrmHint(text: String?): String? {
     if (text.isNullOrBlank()) return null
     val lower = text.lowercase()
@@ -279,10 +446,26 @@ fun detectDrmHint(text: String?): String? {
             "Phát hiện bảo vệ DRM (PlayReady) — nội dung bị khóa bản quyền, không thể tải."
         lower.contains("fairplay") || lower.contains("com.apple.fps") || lower.contains("skd://") ->
             "Phát hiện bảo vệ DRM (FairPlay) — nội dung bị khóa bản quyền, không thể tải."
-        lower.contains("clearkey") || lower.contains("drm protected") ||
-            lower.contains("contentprotection") || lower.contains("sample-aes") ||
-            (lower.contains("drm") && (lower.contains("protect") || lower.contains("encrypt"))) ->
+        lower.contains("this video is drm") || lower.contains("drm protected") ||
+            lower.contains("clearkey") || lower.contains("sample-aes") ||
+            lower.contains("contentprotection") ->
             "Phát hiện luồng mã hóa DRM — không thể giải mã bằng trình tải này."
+        else -> null
+    }
+}
+
+/** Classifies a yt-dlp/download error into an accurate, actionable Vietnamese hint (DRM vs bot-block vs photo-only vs format). */
+fun classifyDownloadError(log: String?): String? {
+    if (log.isNullOrBlank()) return null
+    detectDrmHint(log)?.let { return it }
+    val lower = log.lowercase()
+    return when {
+        lower.contains("no video could be found") ->
+            "Bài đăng này không chứa video (chỉ có ảnh hoặc cần đăng nhập)."
+        lower.contains("requested format is not available") ->
+            "Không tìm thấy định dạng video/audio phù hợp để ghép."
+        lower.contains("impersonat") || lower.contains("http error 400") || lower.contains("http error 403") ->
+            "Bị máy chủ chặn bot hoặc thiếu cookie/giả lập trình duyệt (HTTP 400/403)."
         else -> null
     }
 }

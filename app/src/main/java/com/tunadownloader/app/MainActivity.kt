@@ -65,6 +65,10 @@ class MainActivity : AppCompatActivity() {
         get() = File(filesDir, "ig_cookies.txt")
     private val fbCookiesFile: File
         get() = File(filesDir, "fb_cookies.txt")
+    private val tiktokCookiesFile: File
+        get() = File(filesDir, "tiktok_cookies.txt")
+    private val xCookiesFile: File
+        get() = File(filesDir, "x_cookies.txt")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,7 +133,16 @@ class MainActivity : AppCompatActivity() {
         btnIgLogin.setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("Chọn nền tảng đăng nhập")
-                .setItems(arrayOf("Instagram", "Facebook", "Dán Cookie Instagram thủ công")) { _, which ->
+                .setItems(
+                    arrayOf(
+                        "Instagram",
+                        "Facebook",
+                        "TikTok",
+                        "X / Twitter",
+                        "Dán Cookie Instagram thủ công",
+                        "Dán Cookie X (auth_token + ct0)"
+                    )
+                ) { _, which ->
                     when (which) {
                         0 -> showWebLoginDialog(
                             title = "Đăng nhập Instagram",
@@ -145,7 +158,22 @@ class MainActivity : AppCompatActivity() {
                             requiredCookie = "c_user=",
                             targetFile = fbCookiesFile
                         )
-                        else -> showManualCookieDialog()
+                        2 -> showWebLoginDialog(
+                            title = "Đăng nhập TikTok",
+                            loginUrl = "https://www.tiktok.com/login",
+                            cookieDomain = ".tiktok.com",
+                            requiredCookie = "sessionid=",
+                            targetFile = tiktokCookiesFile
+                        )
+                        3 -> showWebLoginDialog(
+                            title = "Đăng nhập X / Twitter",
+                            loginUrl = "https://x.com/i/flow/login",
+                            cookieDomain = ".x.com",
+                            requiredCookie = "auth_token=",
+                            targetFile = xCookiesFile
+                        )
+                        4 -> showManualCookieDialog()
+                        else -> showManualXCookieDialog()
                     }
                 }
                 .show()
@@ -278,7 +306,8 @@ class MainActivity : AppCompatActivity() {
         val saveCookiesIfLoggedIn = {
             val raw = readCookies()
             val hasAuth = raw.contains(requiredCookie) ||
-                (cookieDomain == ".instagram.com" && raw.contains("ds_user_id="))
+                (cookieDomain == ".instagram.com" && raw.contains("ds_user_id=")) ||
+                (cookieDomain == ".tiktok.com" && raw.contains("sessionid_ss="))
             if (raw.isNotBlank() && hasAuth) {
                 cookieManager.flush()
                 targetFile.writeText(cookiesToNetscape(raw, cookieDomain))
@@ -380,6 +409,36 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showManualXCookieDialog() {
+        val input = EditText(this).apply {
+            hint = "Dán cookie X (vd: auth_token=...; ct0=...)"
+            minLines = 3
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Dán Cookie X / Twitter")
+            .setView(input)
+            .setPositiveButton("Lưu") { _, _ ->
+                val raw = input.text.toString().trim()
+                if (raw.contains("auth_token=") && raw.contains("ct0=")) {
+                    val cm = CookieManager.getInstance()
+                    raw.split(';').forEach { part ->
+                        val trimmed = part.trim()
+                        if (trimmed.contains('=')) {
+                            cm.setCookie("https://x.com", trimmed)
+                            cm.setCookie("https://twitter.com", trimmed)
+                        }
+                    }
+                    cm.flush()
+                    xCookiesFile.writeText(cookiesToNetscape(raw, ".x.com"))
+                    tvStatus.text = "Đã lưu cookie X / Twitter thủ công! Hãy thử tải lại."
+                } else {
+                    tvStatus.text = "Cookie X phải chứa cả 'auth_token=' và 'ct0='."
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
     private fun startDownload(url: String, isPrivate: Boolean = cbPrivate.isChecked) {
         if (DownloadState.running.get()) {
             tvStatus.text = "Đang có một tác vụ tải chạy nền, vui lòng đợi..."
@@ -400,7 +459,7 @@ class MainActivity : AppCompatActivity() {
         val log = buildString {
             appendLine("App: v$version | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
             appendLine("URL: ${etUrl.text}")
-            appendLine("Cookies: IG=${igCookiesFile.exists()}, FB=${fbCookiesFile.exists()}")
+            appendLine("Cookies: IG=${igCookiesFile.exists()}, FB=${fbCookiesFile.exists()}, TT=${tiktokCookiesFile.exists()}, X=${xCookiesFile.exists()}")
             appendLine("Status:")
             append(tvStatus.text)
         }

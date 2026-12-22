@@ -35,95 +35,463 @@ data class FallbackResult(
     val origin: String? = null,
     val userAgent: String? = null,
     val drmHint: String? = null,
-    val note: String? = null
+    val note: String? = null,
+    val branch: String = "fallback",
+    val resolvedUrl: String? = null,
+    val allowImageOutput: Boolean = true
 )
 
 private data class SniffOutcome(
     val candidates: List<MediaCandidate> = emptyList(),
     val cookieHeader: String? = null,
+    val referer: String? = null,
+    val origin: String? = null,
     val userAgent: String? = null,
     val drmHint: String? = null
 )
 
 /**
  * Multi-tier fallback media extractor & downloader when yt-dlp fails:
- * Tier 1: Instagram API / WebView JSON / embed
+ * Tier 1: Platform-specific extractors (Instagram API, Pinterest scoped JSON, FxTwitter API, TikWM API)
  * Tier 2: WebView deep sniffer (JS fetch/XHR/video.src/MutationObserver hooks + iframe/JSON-LD/player configs + shouldInterceptRequest)
- * Tier 3: Direct HTTP HTML + JSON-LD + regex extraction with cookie jar & Referer/Origin forwarding
+ * Tier 3: Direct HTTP HTML + JSON-LD extraction with strict video-only filtering when allowImageOutput=false
  */
 class MediaFallback(private val context: Context) {
 
-    suspend fun download(pageUrl: String, downloadDir: File): FallbackResult {
+    /** Resolves HTTP redirects (e.g. pin.it, vt.tiktok.com, vm.tiktok.com) and cleans TikTok tracking params. */
+    fun resolveRedirectUrl(rawUrl: String): String {
+        var current = rawUrl
+        runCatching {
+            repeat(6) {
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                    setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                }
+                val code = conn.responseCode
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (code in 300..399 && !loc.isNullOrBlank()) {
+                    current = URL(URL(current), loc).toString()
+                } else {
+                    return@runCatching
+                }
+            }
+        }
+        return if (isTikTokUrl(current)) cleanTikTokUrl(current) else current
+    }
+
+    /** Downloads X/Twitter post photos via FxTwitter public API at original resolution (name=orig). */
+    suspend fun tryFxTwitterPhotos(pageUrl: String, downloadDir: File): FallbackResult {
+        val ref = extractTweetStatusRef(pageUrl) ?: return FallbackResult()
+        val apiUrl = "https://api.fxtwitter.com/${ref.username}/status/${ref.tweetId}"
+        val json = runCatching {
+            fetchText(apiUrl, null, mapOf("User-Agent" to DEFAULT_USER_AGENT))
+        }.getOrNull() ?: return FallbackResult()
+        val photoUrls = parseFxTwitterPhotosFromJson(json)
+        if (photoUrls.isEmpty()) return FallbackResult()
+        val files = downloadFilesParallel(
+            urls = photoUrls,
+            cookieHeader = null,
+            downloadDir = downloadDir,
+            extraHeaders = mapOf("Referer" to "https://x.com/"),
+            allowImageOutput = true
+        )
+        return if (files.isNotEmpty()) {
+            FallbackResult(
+                files = files,
+                branch = "fxtwitter",
+                resolvedUrl = pageUrl,
+                allowImageOutput = true
+            )
+        } else {
+            FallbackResult()
+        }
+    }
+
+    /** Downloads TikTok video (no watermark) or slideshow images via TikWM API fallback. */
+    suspend fun tryTikWmApi(pageUrl: String, downloadDir: File): FallbackResult {
+        val cleanUrl = cleanTikTokUrl(pageUrl)
+        val encoded = java.net.URLEncoder.encode(cleanUrl, "UTF-8")
+        val apiUrl = "https://www.tikwm.com/api/?url=$encoded"
+        val json = runCatching {
+            fetchText(apiUrl, null, mapOf("User-Agent" to DEFAULT_USER_AGENT))
+        }.getOrNull() ?: return FallbackResult()
+        val parsed = parseTikWmResponse(json)
+        if (parsed.imageUrls.isNotEmpty()) {
+            val files = downloadFilesParallel(
+                urls = parsed.imageUrls,
+                cookieHeader = null,
+                downloadDir = downloadDir,
+                extraHeaders = mapOf("Referer" to "https://www.tiktok.com/"),
+                allowImageOutput = true
+            )
+            if (files.isNotEmpty()) {
+                return FallbackResult(
+                    files = files,
+                    branch = "tikwm-photos",
+                    resolvedUrl = cleanUrl,
+                    allowImageOutput = true
+                )
+            }
+        }
+        val videoUrl = parsed.videoUrl
+        if (!videoUrl.isNullOrBlank()) {
+            val file = downloadFile(
+                mediaUrl = videoUrl,
+                cookieHeader = null,
+                downloadDir = downloadDir,
+                extraHeaders = mapOf("Referer" to "https://www.tiktok.com/"),
+                allowImageOutput = false
+            )
+            if (file != null) {
+                return FallbackResult(
+                    files = listOf(file),
+                    branch = "tikwm-mp4",
+                    resolvedUrl = cleanUrl,
+                    allowImageOutput = false
+                )
+            }
+            return FallbackResult(
+                streamUrl = videoUrl,
+                referer = "https://www.tiktok.com/",
+                origin = "https://www.tiktok.com",
+                userAgent = DEFAULT_USER_AGENT,
+                branch = "tikwm-stream",
+                resolvedUrl = cleanUrl,
+                allowImageOutput = false
+            )
+        }
+        return FallbackResult()
+    }
+
+    /**
+     * Pinterest extractor: follows pin.it redirects, parses ONLY scoped relay/PWS JSON blocks
+     * (never full-page .m3u8 regex), prioritizes Carousel -> Idea/Story -> Pin Video -> Single Image -> Board.
+     */
+    suspend fun tryPinterest(pageUrl: String, downloadDir: File): FallbackResult {
+        val resolved = resolveRedirectUrl(pageUrl)
+        val pinId = extractPinterestPinId(resolved)
+        val isBoard = isPinterestBoardUrl(resolved)
+        val cookieHeader = CookieManager.getInstance().getCookie(resolved)
+        val headers = buildHeaders(resolved, originFromUrl(resolved), DEFAULT_USER_AGENT)
+        val html = runCatching { fetchText(resolved, cookieHeader, headers) }.getOrNull() ?: return FallbackResult(resolvedUrl = resolved)
+
+        val blocks = extractPinterestScriptJsonBlocks(html, pinId)
+        val parsed = extractPinterestMediaFromBlocks(blocks, pinId, isBoard)
+        if (parsed.mediaUrls.isEmpty()) {
+            return FallbackResult(resolvedUrl = resolved, branch = "pinterest-json")
+        }
+
+        if (parsed.isVideo) {
+            val stream = parsed.mediaUrls.first()
+            return FallbackResult(
+                streamUrl = stream,
+                referer = resolved,
+                origin = originFromUrl(resolved),
+                userAgent = DEFAULT_USER_AGENT,
+                branch = "pinterest-video",
+                resolvedUrl = resolved,
+                allowImageOutput = false
+            )
+        }
+
+        // Download images upgrading /\d+x/ -> /originals/ with automatic fallback to original URL on HTTP 404
+        val files = coroutineScope {
+            parsed.mediaUrls.distinct().map { originalUrl ->
+                async(Dispatchers.IO) {
+                    val upgraded = upgradePinterestImageUrl(originalUrl)
+                    val dlHeaders = buildHeaders("https://www.pinterest.com/", "https://www.pinterest.com", DEFAULT_USER_AGENT)
+                    downloadFile(upgraded, null, downloadDir, dlHeaders, allowImageOutput = true)
+                        ?: if (upgraded != originalUrl) {
+                            downloadFile(originalUrl, null, downloadDir, dlHeaders, allowImageOutput = true)
+                        } else null
+                }
+            }.awaitAll().filterNotNull()
+        }
+        return if (files.isNotEmpty()) {
+            FallbackResult(
+                files = files,
+                branch = parsed.source,
+                resolvedUrl = resolved,
+                allowImageOutput = true
+            )
+        } else {
+            FallbackResult(resolvedUrl = resolved, branch = parsed.source)
+        }
+    }
+
+    private fun extractPinterestMediaFromBlocks(blocks: List<String>, pinId: String?, isBoard: Boolean): PinterestMediaResult {
+        for (raw in blocks) {
+            val root = runCatching { JSONTokener(raw).nextValue() }.getOrNull() ?: continue
+            if (pinId != null) {
+                val pinNode = findPinterestPinNode(root, pinId)
+                if (pinNode != null) {
+                    val res = extractFromPinterestPinNode(pinNode)
+                    if (res.mediaUrls.isNotEmpty()) return res
+                }
+            } else if (isBoard) {
+                val boardUrls = linkedSetOf<String>()
+                collectBoardPinImages(root, boardUrls)
+                if (boardUrls.isNotEmpty()) {
+                    return PinterestMediaResult(mediaUrls = boardUrls.toList(), isVideo = false, source = "pinterest-board")
+                }
+            }
+        }
+        return PinterestMediaResult()
+    }
+
+    private fun findPinterestPinNode(node: Any?, pinId: String): JSONObject? {
+        when (node) {
+            is JSONObject -> {
+                val id = node.optString("id")
+                val hasMedia = node.has("carousel_data") || node.has("carouselData") ||
+                    node.has("story_pin_data") || node.has("videos") ||
+                    node.has("images") || node.has("imageSpec_orig")
+                if (id == pinId && hasMedia) return node
+
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val lower = key.lowercase()
+                    if (lower.contains("related") || lower.contains("recommend")) continue
+                    val found = findPinterestPinNode(node.opt(key), pinId)
+                    if (found != null) return found
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    val found = findPinterestPinNode(node.opt(i), pinId)
+                    if (found != null) return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun extractFromPinterestPinNode(pin: JSONObject): PinterestMediaResult {
+        // 1. Carousel Pin
+        val carouselUrls = linkedSetOf<String>()
+        val slots = pin.optJSONObject("carousel_data")?.optJSONArray("carousel_slots")
+            ?: pin.optJSONObject("carouselData")?.optJSONArray("carouselSlots")
+        if (slots != null && slots.length() > 0) {
+            for (i in 0 until slots.length()) {
+                val slot = slots.optJSONObject(i) ?: continue
+                extractPinterestOrigImage(slot)?.let { carouselUrls.add(it) }
+            }
+            if (carouselUrls.isNotEmpty()) {
+                return PinterestMediaResult(carouselUrls.toList(), isVideo = false, source = "pinterest-carousel")
+            }
+        }
+
+        // 2. Idea / Story Pin
+        val storyImages = linkedSetOf<String>()
+        val storyVideos = linkedSetOf<String>()
+        val pages = pin.optJSONObject("story_pin_data")?.optJSONArray("pages")
+        if (pages != null && pages.length() > 0) {
+            for (i in 0 until pages.length()) {
+                val page = pages.optJSONObject(i) ?: continue
+                val blocks = page.optJSONArray("blocks") ?: continue
+                for (j in 0 until blocks.length()) {
+                    val block = blocks.optJSONObject(j) ?: continue
+                    val vid = extractPinterestBestVideo(block.optJSONObject("video"))
+                    if (vid != null) {
+                        storyVideos.add(vid)
+                    } else {
+                        extractPinterestOrigImage(block)?.let { storyImages.add(it) }
+                    }
+                }
+            }
+            if (storyVideos.isNotEmpty() && storyImages.isEmpty()) {
+                return PinterestMediaResult(storyVideos.toList(), isVideo = true, source = "pinterest-story-video")
+            }
+            if (storyImages.isNotEmpty()) {
+                return PinterestMediaResult(storyImages.toList(), isVideo = false, source = "pinterest-story")
+            }
+        }
+
+        // 3. Real Pin Video (only inside the matching pin node; prefer V_720P mp4 over V_HLSV4 m3u8)
+        extractPinterestBestVideo(pin.optJSONObject("videos"))?.let {
+            return PinterestMediaResult(listOf(it), isVideo = true, source = "pinterest-video")
+        }
+
+        // 4. Single image Pin
+        extractPinterestOrigImage(pin)?.let {
+            return PinterestMediaResult(listOf(it), isVideo = false, source = "pinterest-image")
+        }
+        return PinterestMediaResult()
+    }
+
+    private fun extractPinterestBestVideo(videosObj: JSONObject?): String? {
+        if (videosObj == null) return null
+        val list = videosObj.optJSONObject("video_list") ?: videosObj.optJSONObject("videoList") ?: return null
+        val order = listOf("V_720P", "V_1080P", "V_480P", "V_EXP7", "V_EXP6", "V_HLSV4", "V_HLSV3_WEB", "V_HLSV3_MOBILE")
+        for (key in order) {
+            val url = list.optJSONObject(key)?.optString("url")?.let { normalizeMediaUrl(it) }
+            if (!url.isNullOrBlank()) return url
+        }
+        val keys = list.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val url = list.optJSONObject(k)?.optString("url")?.let { normalizeMediaUrl(it) }
+            if (!url.isNullOrBlank()) return url
+        }
+        return null
+    }
+
+    private fun extractPinterestOrigImage(obj: JSONObject): String? {
+        val candidates = listOf(
+            obj.optJSONObject("images")?.optJSONObject("orig")?.optString("url"),
+            obj.optJSONObject("imageSpec_orig")?.optString("url"),
+            obj.optJSONObject("image")?.optJSONObject("images")?.optJSONObject("originals")?.optString("url"),
+            obj.optJSONObject("images")?.optJSONObject("736x")?.optString("url"),
+            obj.optJSONObject("images")?.optJSONObject("564x")?.optString("url"),
+            obj.optJSONObject("images")?.optJSONObject("474x")?.optString("url"),
+            obj.optString("image_url"),
+            obj.optString("url")
+        )
+        return candidates.firstNotNullOfOrNull { raw ->
+            val norm = normalizeMediaUrl(raw) ?: return@firstNotNullOfOrNull null
+            if (norm.contains("i.pinimg.com/", ignoreCase = true) && !isAdOrTrackerUrl(norm)) norm else null
+        }
+    }
+
+    private fun collectBoardPinImages(node: Any?, out: MutableSet<String>) {
+        when (node) {
+            is JSONObject -> {
+                if (node.has("images") || node.has("imageSpec_orig")) {
+                    extractPinterestOrigImage(node)?.let { out.add(it) }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val lower = key.lowercase()
+                    if (lower.contains("related") || lower.contains("recommend")) continue
+                    collectBoardPinImages(node.opt(key), out)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectBoardPinImages(node.opt(i), out)
+                }
+            }
+        }
+    }
+
+    suspend fun download(
+        pageUrl: String,
+        downloadDir: File,
+        allowImageOutput: Boolean = true
+    ): FallbackResult {
         val origin = originFromUrl(pageUrl)
 
-        // Tier 1: Domain-specific Instagram extractor
+        // Tier 1: Domain-specific extractors
         val shortcode = extractInstagramShortcode(pageUrl)
         if (shortcode != null) {
             val igResult = tryInstagramApiOrEmbed(shortcode, downloadDir)
             if (igResult.files.isNotEmpty()) return igResult
         }
 
+        if (isPinterestUrl(pageUrl)) {
+            val pinRes = tryPinterest(pageUrl, downloadDir)
+            if (pinRes.files.isNotEmpty() || pinRes.streamUrl != null) return pinRes
+            return pinRes
+        }
+
+        val tweetRef = extractTweetStatusRef(pageUrl)
+        if (tweetRef != null && (allowImageOutput || tweetRef.isPhotoUrl)) {
+            val xRes = tryFxTwitterPhotos(pageUrl, downloadDir)
+            if (xRes.files.isNotEmpty()) return xRes
+        }
+
+        if (isTikTokUrl(pageUrl)) {
+            val tikRes = tryTikWmApi(pageUrl, downloadDir)
+            if (tikRes.files.isNotEmpty() || tikRes.streamUrl != null) return tikRes
+        }
+
         // Tier 2: Multi-layer WebView deep sniffer
-        val sniff = extractViaWebView(pageUrl)
+        val sniff = extractViaWebView(pageUrl, allowImageOutput = allowImageOutput)
         if (sniff.candidates.isNotEmpty()) {
-            val bestStream = sniff.candidates.firstOrNull { it.score >= 25 }
+            val bestStream = sniff.candidates.firstOrNull { it.score >= 25 && !isImageOrThumbnailUrl(it.url) }
             if (bestStream != null) {
                 val isManifest = bestStream.url.contains(".m3u8", ignoreCase = true) ||
                     bestStream.url.contains(".mpd", ignoreCase = true)
+                val ref = sniff.referer ?: pageUrl
+                val orig = sniff.origin ?: origin
                 if (isManifest) {
                     return FallbackResult(
                         streamUrl = bestStream.url,
                         cookieHeader = sniff.cookieHeader,
-                        referer = pageUrl,
-                        origin = origin,
+                        referer = ref,
+                        origin = orig,
                         userAgent = sniff.userAgent ?: DEFAULT_USER_AGENT,
-                        drmHint = sniff.drmHint
+                        drmHint = sniff.drmHint,
+                        branch = "webview-sniffer",
+                        resolvedUrl = pageUrl,
+                        allowImageOutput = false
                     )
                 }
-                val directHeaders = buildHeaders(pageUrl, origin, sniff.userAgent)
-                val files = downloadFilesParallel(listOf(bestStream.url), sniff.cookieHeader, downloadDir, directHeaders)
+                val directHeaders = buildHeaders(ref, orig, sniff.userAgent)
+                val files = downloadFilesParallel(listOf(bestStream.url), sniff.cookieHeader, downloadDir, directHeaders, allowImageOutput = false)
                 if (files.isNotEmpty()) {
                     return FallbackResult(
                         files = files,
                         cookieHeader = sniff.cookieHeader,
-                        referer = pageUrl,
-                        origin = origin,
+                        referer = ref,
+                        origin = orig,
                         userAgent = sniff.userAgent ?: DEFAULT_USER_AGENT,
-                        drmHint = sniff.drmHint
+                        drmHint = sniff.drmHint,
+                        branch = "webview-direct",
+                        resolvedUrl = pageUrl,
+                        allowImageOutput = false
                     )
                 }
                 // Let DownloadService try yt-dlp with forwarded headers if direct download was blocked
                 return FallbackResult(
                     streamUrl = bestStream.url,
                     cookieHeader = sniff.cookieHeader,
-                    referer = pageUrl,
-                    origin = origin,
+                    referer = ref,
+                    origin = orig,
                     userAgent = sniff.userAgent ?: DEFAULT_USER_AGENT,
-                    drmHint = sniff.drmHint
+                    drmHint = sniff.drmHint,
+                    branch = "webview-sniffer",
+                    resolvedUrl = pageUrl,
+                    allowImageOutput = false
                 )
             }
 
-            val imageUrls = sniff.candidates.map { it.url }
-            val files = downloadFilesParallel(
-                imageUrls,
-                sniff.cookieHeader,
-                downloadDir,
-                buildHeaders(pageUrl, origin, sniff.userAgent)
-            )
-            if (files.isNotEmpty()) {
-                return FallbackResult(files = files, drmHint = sniff.drmHint)
+            if (allowImageOutput) {
+                val imageUrls = sniff.candidates.map { it.url }
+                val files = downloadFilesParallel(
+                    imageUrls,
+                    sniff.cookieHeader,
+                    downloadDir,
+                    buildHeaders(sniff.referer ?: pageUrl, sniff.origin ?: origin, sniff.userAgent),
+                    allowImageOutput = true
+                )
+                if (files.isNotEmpty()) {
+                    return FallbackResult(
+                        files = files,
+                        drmHint = sniff.drmHint,
+                        branch = "webview-images",
+                        resolvedUrl = pageUrl,
+                        allowImageOutput = true
+                    )
+                }
             }
         }
 
-        // Tier 3: Direct HTTP HTML + JSON-LD + regex extraction with cookie jar
+        // Tier 3: Direct HTTP HTML + JSON-LD extraction (strictly blocks images when allowImageOutput=false)
         val cookieHeader = CookieManager.getInstance().getCookie(pageUrl)
         val headers = buildHeaders(pageUrl, origin, DEFAULT_USER_AGENT)
         val html = runCatching { fetchText(pageUrl, cookieHeader, headers) }.getOrNull()
         val htmlDrm = detectDrmHint(html) ?: sniff.drmHint
         if (!html.isNullOrBlank()) {
-            val directUrls = extractAllMediaUrlsFromHtml(html)
+            val directUrls = extractAllMediaUrlsFromHtml(html, allowImageOutput = allowImageOutput)
             val ranked = rankMediaCandidates(directUrls.map { MediaCandidate(it, source = "html") })
-            val bestStream = ranked.firstOrNull { it.score >= 25 }
+            val bestStream = ranked.firstOrNull { it.score >= 25 && !isImageOrThumbnailUrl(it.url) }
             if (bestStream != null) {
                 val isManifest = bestStream.url.contains(".m3u8", ignoreCase = true) ||
                     bestStream.url.contains(".mpd", ignoreCase = true)
@@ -134,25 +502,49 @@ class MediaFallback(private val context: Context) {
                         referer = pageUrl,
                         origin = origin,
                         userAgent = DEFAULT_USER_AGENT,
-                        drmHint = htmlDrm
+                        drmHint = htmlDrm,
+                        branch = "html-manifest",
+                        resolvedUrl = pageUrl,
+                        allowImageOutput = false
                     )
                 }
-                val files = downloadFilesParallel(listOf(bestStream.url), cookieHeader, downloadDir, headers)
-                if (files.isNotEmpty()) return FallbackResult(files = files, drmHint = htmlDrm)
+                val files = downloadFilesParallel(listOf(bestStream.url), cookieHeader, downloadDir, headers, allowImageOutput = false)
+                if (files.isNotEmpty()) {
+                    return FallbackResult(
+                        files = files,
+                        drmHint = htmlDrm,
+                        branch = "html-direct",
+                        resolvedUrl = pageUrl,
+                        allowImageOutput = false
+                    )
+                }
                 return FallbackResult(
                     streamUrl = bestStream.url,
                     cookieHeader = cookieHeader,
                     referer = pageUrl,
                     origin = origin,
                     userAgent = DEFAULT_USER_AGENT,
-                    drmHint = htmlDrm
+                    drmHint = htmlDrm,
+                    branch = "html-video",
+                    resolvedUrl = pageUrl,
+                    allowImageOutput = false
                 )
             }
-            val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir, headers)
-            if (files.isNotEmpty()) return FallbackResult(files = files, drmHint = htmlDrm)
+            if (allowImageOutput && directUrls.isNotEmpty()) {
+                val files = downloadFilesParallel(directUrls, cookieHeader, downloadDir, headers, allowImageOutput = true)
+                if (files.isNotEmpty()) {
+                    return FallbackResult(
+                        files = files,
+                        drmHint = htmlDrm,
+                        branch = "html-images",
+                        resolvedUrl = pageUrl,
+                        allowImageOutput = true
+                    )
+                }
+            }
         }
 
-        return FallbackResult(drmHint = htmlDrm)
+        return FallbackResult(drmHint = htmlDrm, resolvedUrl = pageUrl, allowImageOutput = allowImageOutput)
     }
 
     /** Downloads a single direct media URL with forwarded session headers, magic-byte validation, and atomic rename. */
@@ -399,6 +791,7 @@ class MediaFallback(private val context: Context) {
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun extractViaWebView(
         pageUrl: String,
+        allowImageOutput: Boolean = true,
         maxWaitAfterFinishMs: Long = 5_500L,
         totalTimeoutMs: Long = 20_000L
     ): SniffOutcome = withContext(Dispatchers.Main) {
@@ -415,6 +808,7 @@ class MediaFallback(private val context: Context) {
                 cm.setAcceptThirdPartyCookies(webView, true)
 
                 val intercepted = CopyOnWriteArrayList<MediaCandidate>()
+                val capturedHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
                 val handler = Handler(Looper.getMainLooper())
                 val ua = webView.settings.userAgentString ?: DEFAULT_USER_AGENT
 
@@ -578,18 +972,23 @@ class MediaFallback(private val context: Context) {
                 """.trimIndent()
 
                 fun finishWithCollected(jsUrls: List<String>, jsDrm: String?) {
-                    val cookies = cm.getCookie(pageUrl)
                     val combined = if (preferImagesOnly) {
                         jsUrls.map { MediaCandidate(it, source = "dom") }
                     } else {
                         intercepted + jsUrls.map { MediaCandidate(it, source = "js") }
                     }
-                    val ranked = rankMediaCandidates(combined)
+                    val filtered = if (allowImageOutput) combined else combined.filterNot { isImageOrThumbnailUrl(it.url) }
+                    val ranked = rankMediaCandidates(filtered)
+                    val topUrl = ranked.firstOrNull()?.url
+                    val reqHeaders = topUrl?.let { capturedHeaders[it] }.orEmpty()
+                    val cookies = reqHeaders["Cookie"] ?: topUrl?.let { cm.getCookie(it) } ?: cm.getCookie(pageUrl)
                     cleanupAndResume(
                         SniffOutcome(
                             candidates = ranked,
                             cookieHeader = cookies,
-                            userAgent = ua,
+                            referer = reqHeaders["Referer"] ?: pageUrl,
+                            origin = reqHeaders["Origin"] ?: originFromUrl(pageUrl),
+                            userAgent = reqHeaders["User-Agent"] ?: ua,
                             drmHint = detectDrmHint(jsDrm)
                         )
                     )
@@ -634,9 +1033,11 @@ class MediaFallback(private val context: Context) {
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
-                        val accept = request?.requestHeaders?.get("Accept").orEmpty()
-                        if (reqUrl != null && isVideoStreamUrl(reqUrl, accept)) {
+                        val headers = request?.requestHeaders.orEmpty()
+                        val accept = headers["Accept"].orEmpty()
+                        if (reqUrl != null && isVideoStreamUrl(reqUrl, accept) && !isImageOrThumbnailUrl(reqUrl)) {
                             intercepted.add(MediaCandidate(reqUrl, contentType = accept, source = "intercept"))
+                            capturedHeaders[normalizeMediaUrl(reqUrl) ?: reqUrl] = headers
                         }
                         return super.shouldInterceptRequest(view, request)
                     }
@@ -674,10 +1075,11 @@ class MediaFallback(private val context: Context) {
         urls: List<String>,
         cookieHeader: String?,
         downloadDir: File,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        allowImageOutput: Boolean = true
     ): List<File> = coroutineScope {
         urls.map { url ->
-            async(Dispatchers.IO) { downloadFile(url, cookieHeader, downloadDir, extraHeaders) }
+            async(Dispatchers.IO) { downloadFile(url, cookieHeader, downloadDir, extraHeaders, allowImageOutput) }
         }.awaitAll().filterNotNull()
     }
 
@@ -685,7 +1087,8 @@ class MediaFallback(private val context: Context) {
         mediaUrl: String,
         cookieHeader: String?,
         downloadDir: File,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        allowImageOutput: Boolean = true
     ): File? {
         var partFile: File? = null
         return runCatching {
@@ -704,6 +1107,7 @@ class MediaFallback(private val context: Context) {
                 if (read <= 0) return null
                 val slice = if (read == header.size) header else header.copyOf(read)
                 val ext = detectMediaExtension(slice, contentType) ?: return null
+                if (!allowImageOutput && ext in setOf("jpg", "jpeg", "png", "webp")) return null
 
                 val baseName = "media_${System.currentTimeMillis()}_${(100..999).random()}"
                 partFile = File(downloadDir, "$baseName.$ext.part")

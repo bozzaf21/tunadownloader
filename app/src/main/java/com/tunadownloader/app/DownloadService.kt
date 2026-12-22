@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
@@ -16,6 +17,7 @@ import android.webkit.CookieManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.lifecycle.MutableLiveData
+import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
@@ -84,20 +86,78 @@ class DownloadService : Service() {
 
     private fun applySessionHeaders(
         req: YoutubeDLRequest,
+        targetUrl: String,
         referer: String?,
         origin: String?,
         userAgent: String?,
-        cookieHeader: String?
+        cookieFile: File?
     ) {
         if (!referer.isNullOrBlank()) req.addOption("--referer", referer)
         if (!userAgent.isNullOrBlank()) req.addOption("--user-agent", userAgent)
         if (!origin.isNullOrBlank()) req.addOption("--add-header", "Origin:$origin")
-        if (!cookieHeader.isNullOrBlank()) req.addOption("--add-header", "Cookie:$cookieHeader")
+        // Always pass cookies as a domain-scoped Netscape file (never deprecated --add-header Cookie:...)
+        if (cookieFile != null && cookieFile.exists() && cookieFile.length() > 0L) {
+            req.addOption("--cookies", cookieFile.absolutePath)
+        }
     }
 
-    private suspend fun runDownload(url: String, isPrivate: Boolean) {
-        val igCookies = File(filesDir, "ig_cookies.txt")
-        val fbCookies = File(filesDir, "fb_cookies.txt")
+    private fun resolveDomainCookieFile(targetUrl: String): File? {
+        val name = resolveCookieFileNameForUrl(targetUrl) ?: return null
+        return File(filesDir, name).takeIf { it.exists() && it.length() > 0L }
+    }
+
+    private fun createTempCookieFile(targetUrl: String, cookieHeader: String?): File? {
+        if (cookieHeader.isNullOrBlank()) return null
+        val domain = cookieDomainFromUrl(targetUrl) ?: return null
+        return runCatching {
+            val f = File(cacheDir, "tmp_cookies_${System.currentTimeMillis()}_${(100..999).random()}.txt")
+            f.writeText(cookiesToNetscape(cookieHeader, domain))
+            f
+        }.getOrNull()
+    }
+
+    /** Validates video output has a real video track and size > 50 KB using MediaMetadataRetriever. */
+    private fun hasValidVideoTrack(file: File): Boolean {
+        if (!file.exists() || file.length() <= MIN_VIDEO_BYTES) return false
+        val hdr = ByteArray(64).also { buf -> runCatching { file.inputStream().use { s -> s.read(buf) } } }
+        val ext = detectMediaExtension(hdr, "")
+        if (ext == null || ext in IMAGE_EXTS) return false
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+            hasVideo.equals("yes", ignoreCase = true)
+        } catch (_: Exception) {
+            // Fall back to magic-byte validation if retriever cannot parse a valid container
+            ext in VIDEO_EXTS && file.length() > MIN_VIDEO_BYTES
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun formatSize(bytes: Long): String {
+        val kb = bytes / 1024.0
+        return if (kb >= 1024.0) "%.1fMB".format(kb / 1024.0) else "%.0fKB".format(kb)
+    }
+
+    private fun finishWithFiles(
+        branch: String,
+        resolvedUrl: String,
+        files: List<File>,
+        destLabel: String,
+        isPrivate: Boolean,
+        note: String? = null
+    ) {
+        if (!isPrivate) files.forEach { MediaScannerConnection.scanFile(applicationContext, arrayOf(it.absolutePath), null, null) }
+        val total = files.sumOf { it.length() }
+        val names = files.take(3).joinToString(", ") { it.name } + if (files.size > 3) " (+${files.size - 3})" else ""
+        val summary = note ?: "Đã tải xong ${files.size} file ($names, ${formatSize(total)}) vào $destLabel\n[$branch] $resolvedUrl"
+        finish(summary, done = true)
+    }
+
+    private suspend fun runDownload(rawUrl: String, isPrivate: Boolean) {
+        runCatching { FFmpeg.getInstance().init(applicationContext) }
+
         val downloadDir = if (isPrivate) {
             File(filesDir, "private_media")
         } else {
@@ -110,28 +170,85 @@ class DownloadService : Service() {
         if (!downloadDir.exists()) downloadDir.mkdirs()
 
         val fallbackHelper = MediaFallback(applicationContext)
+        val url = if (isPinterestUrl(rawUrl) || isTikTokUrl(rawUrl)) {
+            fallbackHelper.resolveRedirectUrl(rawUrl)
+        } else {
+            rawUrl
+        }
+
+        // Photo-first routes: avoid yt-dlp video extractor grabbing wrong media or failing
         if (isFacebookPhotoUrl(url)) {
-            val fb = fallbackHelper.download(url, downloadDir)
+            val fb = fallbackHelper.download(url, downloadDir, allowImageOutput = true)
             if (fb.files.isNotEmpty()) {
-                finish(fb.note ?: "Đã tải xong ${fb.files.size} ảnh vào $destLabel", done = true)
+                finishWithFiles(fb.branch, url, fb.files, destLabel, isPrivate, fb.note)
                 return
             }
         }
 
-        val pageOrigin = originFromUrl(url)
-        val initialCookieHeader = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-        val cookieFile = when {
-            url.contains("instagram.com", ignoreCase = true) && igCookies.exists() -> igCookies
-            url.contains("facebook.com", ignoreCase = true) && fbCookies.exists() -> fbCookies
-            else -> null
+        val tweetRef = extractTweetStatusRef(url)
+        if (tweetRef != null && tweetRef.isPhotoUrl) {
+            report(10, "Đang tải ảnh gốc X/Twitter (FxTwitter)...")
+            val xRes = fallbackHelper.tryFxTwitterPhotos(url, downloadDir)
+            if (xRes.files.isNotEmpty()) {
+                finishWithFiles(xRes.branch, url, xRes.files, destLabel, isPrivate)
+                return
+            }
         }
 
-        // Strategy 1: Primary yt-dlp + aria2c + avc/mp4 preference + forwarded session headers
+        if (isPinterestUrl(url)) {
+            report(10, "Đang phân tích dữ liệu Pinterest...")
+            val pinRes = fallbackHelper.tryPinterest(url, downloadDir)
+            if (pinRes.files.isNotEmpty()) {
+                finishWithFiles(pinRes.branch, pinRes.resolvedUrl ?: url, pinRes.files, destLabel, isPrivate)
+                return
+            }
+            if (pinRes.streamUrl != null) {
+                val outBase = "video_${System.currentTimeMillis()}"
+                val pinTail = ArrayDeque<String>()
+                val pinOk = try {
+                    val req = YoutubeDLRequest(pinRes.streamUrl).apply {
+                        addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
+                        addOption("-f", VIDEO_FORMAT_SPEC)
+                        addOption("--merge-output-format", "mp4")
+                        addOption("--remux-video", "mp4")
+                        addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
+                        addOption("-N", "8")
+                        applySessionHeaders(
+                            this,
+                            targetUrl = pinRes.streamUrl,
+                            referer = pinRes.referer ?: url,
+                            origin = pinRes.origin ?: originFromUrl(url),
+                            userAgent = pinRes.userAgent ?: MediaFallback.DEFAULT_USER_AGENT,
+                            cookieFile = null
+                        )
+                    }
+                    YoutubeDL.getInstance().execute(req) { progress, eta, line ->
+                        pushTail(pinTail, line)
+                        if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải video Pinterest: ${progress.toInt()}% (còn ${eta}s)")
+                    }
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (pinOk) {
+                    finalizeAndFinish(downloadDir, outBase, isPrivate, destLabel, pinRes.branch, pinRes.resolvedUrl ?: url)
+                    return
+                }
+            }
+        }
+
+        val pageOrigin = originFromUrl(url)
+        val domainCookieFile = resolveDomainCookieFile(url)
+        val primaryOutBase = "ytdlp_${System.currentTimeMillis()}"
+
+        // Strategy 1: Primary yt-dlp + aria2c + unified merge format + domain-scoped Netscape cookie file
         val primaryTail = ArrayDeque<String>()
         val primaryError = try {
             val request = YoutubeDLRequest(url).apply {
-                addOption("-o", "${downloadDir.absolutePath}/%(title).80s.%(ext)s")
-                addOption("-f", "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc][ext=mp4]/best[ext=mp4]/best")
+                addOption("-o", "${downloadDir.absolutePath}/$primaryOutBase.%(ext)s")
+                addOption("-f", VIDEO_FORMAT_SPEC)
                 addOption("-N", "8")
                 addOption("--merge-output-format", "mp4")
                 addOption("--remux-video", "mp4")
@@ -140,19 +257,18 @@ class DownloadService : Service() {
                 addOption("--downloader-args", "aria2c:-x 16 -s 16 -k 1M --file-allocation=none")
                 applySessionHeaders(
                     this,
+                    targetUrl = url,
                     referer = url,
                     origin = pageOrigin,
                     userAgent = MediaFallback.DEFAULT_USER_AGENT,
-                    cookieHeader = if (cookieFile == null) initialCookieHeader else null
+                    cookieFile = domainCookieFile
                 )
-                cookieFile?.let { addOption("--cookies", it.absolutePath) }
             }
             YoutubeDL.getInstance().execute(request) { progress, eta, line ->
                 pushTail(primaryTail, line)
                 if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải: ${progress.toInt()}% (còn ${eta}s)")
             }
-            if (!isPrivate) scanDir(downloadDir)
-            finish("Tải xong! Đã lưu tại $destLabel", done = true)
+            finalizeAndFinish(downloadDir, primaryOutBase, isPrivate, destLabel, "yt-dlp", url)
             return
         } catch (e: CancellationException) {
             throw e
@@ -160,11 +276,27 @@ class DownloadService : Service() {
             e.message
         }
 
-        // Strategy 2: Deep fallback extraction (IG API / WebView sniffer / direct HTML+JSON-LD)
+        // If X/Twitter says no video found, switch immediately to FxTwitter photo extraction
+        val primaryCombined = (primaryError.orEmpty() + " " + primaryTail.joinToString(" "))
+        if (tweetRef != null && primaryCombined.contains("no video could be found", ignoreCase = true)) {
+            report(10, "Tweet chỉ có ảnh, đang tải qua FxTwitter...")
+            val xRes = fallbackHelper.tryFxTwitterPhotos(url, downloadDir)
+            if (xRes.files.isNotEmpty()) {
+                finishWithFiles(xRes.branch, url, xRes.files, destLabel, isPrivate)
+                return
+            }
+        }
+
+        // Strategy 2: Platform/WebView fallback (video-only for generic/embedded sites to prevent thumbnail saves)
+        val allowImages = isFacebookPhotoUrl(url) ||
+            extractInstagramShortcode(url) != null ||
+            isPinterestUrl(url) ||
+            isTikTokUrl(url) ||
+            tweetRef != null
         report(0, "Đang dò luồng media nâng cao...")
-        val fallback = fallbackHelper.download(url, downloadDir)
+        val fallback = fallbackHelper.download(url, downloadDir, allowImageOutput = allowImages)
         if (fallback.files.isNotEmpty() && fallback.streamUrl == null) {
-            finish(fallback.note ?: "Đã tải xong ${fallback.files.size} file vào $destLabel", done = true)
+            finishWithFiles(fallback.branch, fallback.resolvedUrl ?: url, fallback.files, destLabel, isPrivate, fallback.note)
             return
         }
 
@@ -173,119 +305,129 @@ class DownloadService : Service() {
         val referer = fallback.referer ?: url
         val origin = fallback.origin ?: pageOrigin
         val userAgent = fallback.userAgent ?: MediaFallback.DEFAULT_USER_AGENT
-        val cookieHeader = fallback.cookieHeader ?: initialCookieHeader
+        val cookieHeader = fallback.cookieHeader
         val hlsTail = ArrayDeque<String>()
         var streamError: String? = null
+        val tempStreamCookieFile = if (streamUrl != null) {
+            resolveDomainCookieFile(streamUrl) ?: createTempCookieFile(streamUrl, cookieHeader)
+        } else {
+            domainCookieFile
+        }
+        val shouldDeleteTempCookie = tempStreamCookieFile != null &&
+            tempStreamCookieFile.parentFile == cacheDir
 
-        val downloadedStream = if (streamUrl != null) {
-            // Strategy 2a: yt-dlp with forwarded headers & faststart remux
-            try {
-                val hlsReq = YoutubeDLRequest(streamUrl).apply {
-                    addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
-                    addOption("-f", "best[ext=mp4]/best")
-                    addOption("--merge-output-format", "mp4")
-                    addOption("--remux-video", "mp4")
-                    addOption("--fixup", "force")
-                    addOption("--no-hls-use-mpegts")
-                    addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
-                    addOption("-N", "8")
-                    applySessionHeaders(this, referer, origin, userAgent, cookieHeader)
+        try {
+            val downloadedStream = if (streamUrl != null) {
+                // Strategy 2a: yt-dlp with domain-scoped Netscape cookie file & unified format spec
+                try {
+                    val hlsReq = YoutubeDLRequest(streamUrl).apply {
+                        addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
+                        addOption("-f", VIDEO_FORMAT_SPEC)
+                        addOption("--merge-output-format", "mp4")
+                        addOption("--remux-video", "mp4")
+                        addOption("--fixup", "force")
+                        if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+                            addOption("--no-hls-use-mpegts")
+                        }
+                        addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
+                        addOption("-N", "8")
+                        applySessionHeaders(this, streamUrl, referer, origin, userAgent, tempStreamCookieFile)
+                    }
+                    YoutubeDL.getInstance().execute(hlsReq) { progress, eta, line ->
+                        pushTail(hlsTail, line)
+                        if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải video: ${progress.toInt()}% (còn ${eta}s)")
+                    }
+                    true
+                } catch (ex: CancellationException) {
+                    throw ex
+                } catch (ex: Exception) {
+                    streamError = ex.message
+                    false
                 }
-                YoutubeDL.getInstance().execute(hlsReq) { progress, eta, line ->
-                    pushTail(hlsTail, line)
-                    if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải video: ${progress.toInt()}% (còn ${eta}s)")
+            } else {
+                false
+            }
+
+            if (downloadedStream) {
+                finalizeAndFinish(downloadDir, outBase, isPrivate, destLabel, fallback.branch, url)
+                return
+            }
+
+            // Strategy 3: Native yt-dlp downloader (-N 8, no aria2c) with unified format spec
+            val retryTarget = streamUrl ?: url
+            report(0, "Đang thử tải lại (chế độ tương thích)...")
+            val relaxedTail = ArrayDeque<String>()
+            val retryCookie = if (retryTarget == url) domainCookieFile else tempStreamCookieFile
+            val relaxedOk = try {
+                val req = YoutubeDLRequest(retryTarget).apply {
+                    addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
+                    addOption("-f", VIDEO_FORMAT_SPEC)
+                    addOption("--merge-output-format", "mp4")
+                    addOption("--fixup", "force")
+                    if (retryTarget.contains(".m3u8", ignoreCase = true)) {
+                        addOption("--no-hls-use-mpegts")
+                    }
+                    addOption("--retries", "5")
+                    addOption("--fragment-retries", "5")
+                    addOption("-N", "8")
+                    applySessionHeaders(this, retryTarget, referer, origin, userAgent, retryCookie)
+                }
+                YoutubeDL.getInstance().execute(req) { progress, eta, line ->
+                    pushTail(relaxedTail, line)
+                    if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải lại: ${progress.toInt()}% (còn ${eta}s)")
                 }
                 true
             } catch (ex: CancellationException) {
                 throw ex
             } catch (ex: Exception) {
-                streamError = ex.message
+                streamError = ex.message ?: streamError
                 false
             }
-        } else {
-            false
-        }
 
-        if (downloadedStream) {
-            finalizeAndFinish(downloadDir, outBase, isPrivate, destLabel)
-            return
-        }
-
-        // Strategy 3: Relaxed format + native downloader (-N 8, no aria2c)
-        val retryTarget = streamUrl ?: url
-        report(0, "Đang thử tải lại (chế độ tương thích)...")
-        val relaxedTail = ArrayDeque<String>()
-        val relaxedOk = try {
-            val req = YoutubeDLRequest(retryTarget).apply {
-                addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
-                addOption("-f", "best")
-                addOption("--fixup", "force")
-                addOption("--no-hls-use-mpegts")
-                addOption("--retries", "5")
-                addOption("--fragment-retries", "5")
-                addOption("-N", "8")
-                applySessionHeaders(
-                    this,
-                    referer = referer,
-                    origin = origin,
-                    userAgent = userAgent,
-                    cookieHeader = if (retryTarget == url && cookieFile != null) null else cookieHeader
-                )
-                if (retryTarget == url) cookieFile?.let { addOption("--cookies", it.absolutePath) }
-            }
-            YoutubeDL.getInstance().execute(req) { progress, eta, line ->
-                pushTail(relaxedTail, line)
-                if (progress >= 0f) report(progress.toInt().coerceIn(0, 100), "Đang tải lại: ${progress.toInt()}% (còn ${eta}s)")
-            }
-            true
-        } catch (ex: CancellationException) {
-            throw ex
-        } catch (ex: Exception) {
-            streamError = ex.message ?: streamError
-            false
-        }
-
-        if (relaxedOk) {
-            finalizeAndFinish(downloadDir, outBase, isPrivate, destLabel)
-            return
-        }
-
-        // Strategy 4: Direct HTTP fallback if sniffed URL is a progressive file (not HLS/DASH manifest)
-        if (streamUrl != null && !streamUrl.contains(".m3u8", ignoreCase = true) && !streamUrl.contains(".mpd", ignoreCase = true)) {
-            val directFile = fallbackHelper.downloadDirectFile(
-                mediaUrl = streamUrl,
-                cookieHeader = cookieHeader,
-                downloadDir = downloadDir,
-                referer = referer,
-                origin = origin,
-                userAgent = userAgent
-            )
-            if (directFile != null) {
-                finish("Tải video xong! (${directFile.name})", done = true)
+            if (relaxedOk) {
+                finalizeAndFinish(downloadDir, outBase, isPrivate, destLabel, "yt-dlp-retry", url)
                 return
             }
-        }
 
-        if (fallback.files.isNotEmpty()) {
-            finish(fallback.note ?: "Đã tải xong ${fallback.files.size} file vào $destLabel", done = true)
-            return
-        }
+            // Strategy 4: Direct HTTP fallback if sniffed URL is a progressive file (not HLS/DASH manifest)
+            if (streamUrl != null && !streamUrl.contains(".m3u8", ignoreCase = true) && !streamUrl.contains(".mpd", ignoreCase = true)) {
+                val directFile = fallbackHelper.downloadDirectFile(
+                    mediaUrl = streamUrl,
+                    cookieHeader = cookieHeader,
+                    downloadDir = downloadDir,
+                    referer = referer,
+                    origin = origin,
+                    userAgent = userAgent
+                )
+                if (directFile != null && hasValidVideoTrack(directFile)) {
+                    finishWithFiles("direct-http", url, listOf(directFile), destLabel, isPrivate)
+                    return
+                } else {
+                    directFile?.delete()
+                }
+            }
 
-        val combinedLog = buildString {
-            append(primaryError.orEmpty()).append(' ')
-            append(streamError.orEmpty()).append(' ')
-            append(primaryTail.joinToString(" ")).append(' ')
-            append(hlsTail.joinToString(" ")).append(' ')
-            append(relaxedTail.joinToString(" "))
+            val combinedLog = buildString {
+                append(primaryError.orEmpty()).append(' ')
+                append(streamError.orEmpty()).append(' ')
+                append(primaryTail.joinToString(" ")).append(' ')
+                append(hlsTail.joinToString(" ")).append(' ')
+                append(relaxedTail.joinToString(" "))
+            }
+            val errorHint = fallback.drmHint ?: classifyDownloadError(combinedLog)
+            val diagTail = (relaxedTail.ifEmpty { hlsTail.ifEmpty { primaryTail } }).joinToString("\n")
+            val msg = buildString {
+                append("Tải thất bại: ${streamError ?: primaryError ?: "không rõ lỗi"}")
+                if (errorHint != null) append("\n$errorHint")
+                append("\nResolved URL: $url")
+                if (diagTail.isNotBlank()) append("\n$diagTail")
+            }
+            finish(msg)
+        } finally {
+            if (shouldDeleteTempCookie) {
+                runCatching { tempStreamCookieFile?.delete() }
+            }
         }
-        val drmHint = fallback.drmHint ?: detectDrmHint(combinedLog)
-        val diagTail = (relaxedTail.ifEmpty { hlsTail.ifEmpty { primaryTail } }).joinToString("\n")
-        val msg = buildString {
-            append("Tải thất bại: ${streamError ?: primaryError ?: "không rõ lỗi"}")
-            if (drmHint != null) append("\n$drmHint")
-            if (diagTail.isNotBlank()) append("\n$diagTail")
-        }
-        finish(msg)
     }
 
     private fun pushTail(tail: ArrayDeque<String>, line: String) {
@@ -294,7 +436,14 @@ class DownloadService : Service() {
         tail.addLast(line.trim().take(120))
     }
 
-    private fun finalizeAndFinish(downloadDir: File, outBase: String, isPrivate: Boolean, destLabel: String) {
+    private fun finalizeAndFinish(
+        downloadDir: File,
+        outBase: String,
+        isPrivate: Boolean,
+        destLabel: String,
+        branch: String,
+        resolvedUrl: String
+    ) {
         val rawFile = downloadDir.listFiles()?.firstOrNull {
             it.name.startsWith(outBase) && !it.name.endsWith(".part")
         }
@@ -307,26 +456,27 @@ class DownloadService : Service() {
             }
             else -> rawFile
         }
-        if (outFile != null && outFile.exists() && outFile.length() > 0L) {
-            val hdr = ByteArray(64).also { buf -> runCatching { outFile.inputStream().use { s -> s.read(buf) } } }
-            val ext = detectMediaExtension(hdr, "")
-            if (ext == null) {
-                outFile.delete()
-                finish("Tải thất bại: tệp tải về không phải video/ảnh hợp lệ (có thể bị chặn hoặc trả trang lỗi HTML).")
-                return
-            }
-            if (!isPrivate) scanDir(downloadDir)
-            val mb = outFile.length() / (1024 * 1024)
-            val note = when {
-                cleanTs != null && outFile != cleanTs -> "đã gỡ PNG giả + remux MP4 -> "
-                cleanTs != null -> "đã gỡ PNG giả (TS, remux lỗi: ${remuxError[0] ?: "?"}) -> "
-                else -> ""
-            }
-            finish("Tải video xong! (${note}${outFile.name}, ${mb}MB, format=$ext) tại $destLabel", done = true)
-        } else {
-            if (!isPrivate) scanDir(downloadDir)
-            finish("Tải video xong! Đã lưu tại $destLabel", done = true)
+        if (outFile == null || !outFile.exists() || outFile.length() == 0L) {
+            finish("Tải thất bại: không tạo được file video đầu ra.\n[$branch] $resolvedUrl")
+            return
         }
+        if (!hasValidVideoTrack(outFile)) {
+            val badSize = formatSize(outFile.length())
+            val badName = outFile.name
+            outFile.delete()
+            finish("Tải thất bại: tệp $badName ($badSize) không phải video hợp lệ hoặc quá nhỏ (có thể là ảnh thumbnail/trang lỗi).\n[$branch] $resolvedUrl")
+            return
+        }
+        if (!isPrivate) scanDir(downloadDir)
+        val note = when {
+            cleanTs != null && outFile != cleanTs -> "đã gỡ PNG giả + remux MP4 -> "
+            cleanTs != null -> "đã gỡ PNG giả (TS, remux lỗi: ${remuxError[0] ?: "?"}) -> "
+            else -> ""
+        }
+        finish(
+            "Tải video xong! (${note}${outFile.name}, ${formatSize(outFile.length())}) tại $destLabel\n[$branch] $resolvedUrl",
+            done = true
+        )
     }
 
     private fun report(pct: Int, text: String) {
@@ -477,6 +627,10 @@ class DownloadService : Service() {
     companion object {
         const val EXTRA_URL = "url"
         const val EXTRA_PRIVATE = "private"
+        private const val VIDEO_FORMAT_SPEC = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b/bv"
+        private const val MIN_VIDEO_BYTES = 50L * 1024L
+        private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp")
+        private val VIDEO_EXTS = setOf("mp4", "webm", "mov", "mkv", "ts")
         private const val CHANNEL_ID = "downloads"
         private const val NOTIF_ID = 1001
         private const val NOTIF_DONE_ID = 1002

@@ -221,4 +221,96 @@ class UrlExtractorTest {
         assertEquals(1.toByte(), cleaned[1])
         assertEquals(2.toByte(), cleaned[seg1.size + 1])
     }
+
+    @Test
+    fun mapsDomainScopedCookieFilesWithoutCrossDomainLeakage() {
+        assertEquals("ig_cookies.txt", resolveCookieFileNameForUrl("https://www.instagram.com/reel/abc/"))
+        assertEquals("fb_cookies.txt", resolveCookieFileNameForUrl("https://m.facebook.com/watch/?v=1"))
+        assertEquals("tiktok_cookies.txt", resolveCookieFileNameForUrl("https://vt.tiktok.com/ZSGcGU51Y/"))
+        assertEquals("x_cookies.txt", resolveCookieFileNameForUrl("https://x.com/user/status/123/photo/1"))
+        assertEquals("x_cookies.txt", resolveCookieFileNameForUrl("https://twitter.com/user/status/123"))
+        assertNull(resolveCookieFileNameForUrl("https://pin.it/4zLDBJMYA"))
+        assertNull(resolveCookieFileNameForUrl("https://viet69.be/video/123"))
+    }
+
+    @Test
+    fun classifiesHttp400AndBotBlockWithoutMislabelingAsDrm() {
+        assertNull(detectDrmHint("HTTP Error 400: Bad Request (no impersonate target is available)"))
+        val botMsg = classifyDownloadError("WARNING: no impersonate target is available\nERROR: HTTP Error 400: Bad Request")
+        assertNotNull(botMsg)
+        assertFalse(botMsg!!.contains("DRM"))
+        assertTrue(classifyDownloadError("ERROR: No video could be found in this tweet")!!.contains("không chứa video"))
+        assertTrue(classifyDownloadError("ERROR: Requested format is not available")!!.contains("định dạng"))
+        assertTrue(classifyDownloadError("ERROR: This video is DRM protected")!!.contains("DRM"))
+    }
+
+    @Test
+    fun cleansTikTokTrackingQueryParams() {
+        assertEquals(
+            "https://www.tiktok.com/@creator/video/7400000000000000000",
+            cleanTikTokUrl("https://www.tiktok.com/@creator/video/7400000000000000000/?_r=1&_t=abc123")
+        )
+    }
+
+    @Test
+    fun parsesTikWmResponseForVideoAndSlideshow() {
+        val videoJson = """{"code":0,"data":{"hdplay":"https:\/\/cdn.tikwm.com\/hd.mp4","play":"https:\/\/cdn.tikwm.com\/sd.mp4"}}"""
+        val vRes = parseTikWmResponse(videoJson)
+        assertEquals("https://cdn.tikwm.com/hd.mp4", vRes.videoUrl)
+        assertTrue(vRes.imageUrls.isEmpty())
+
+        val slideJson = """{"code":0,"data":{"images":["https:\/\/cdn.tikwm.com\/1.jpg","https:\/\/cdn.tikwm.com\/2.jpg"]}}"""
+        val sRes = parseTikWmResponse(slideJson)
+        assertEquals(listOf("https://cdn.tikwm.com/1.jpg", "https://cdn.tikwm.com/2.jpg"), sRes.imageUrls)
+    }
+
+    @Test
+    fun extractsTweetPhotoRefAndParsesFxTwitterPhotosAsOrig() {
+        val ref = extractTweetStatusRef("https://x.com/alice/status/123456789/photo/1")
+        assertNotNull(ref)
+        assertEquals("alice", ref!!.username)
+        assertEquals("123456789", ref.tweetId)
+        assertTrue(ref.isPhotoUrl)
+
+        val fxJson = """{"tweet":{"media":{"photos":[{"url":"https://pbs.twimg.com/media/AbCdEf.jpg?name=large"}]}}}"""
+        assertEquals(
+            listOf("https://pbs.twimg.com/media/AbCdEf.jpg?name=orig"),
+            parseFxTwitterPhotosFromJson(fxJson)
+        )
+        assertEquals(
+            "https://pbs.twimg.com/media/XyZ.jpg?name=orig",
+            normalizeTwitterImageUrl("https://pbs.twimg.com/media/XyZ.jpg")
+        )
+    }
+
+    @Test
+    fun handlesPinterestUrlsUpgradesToOriginalsAndScopesRelayJson() {
+        assertTrue(isPinterestUrl("https://pin.it/4zLDBJMYA"))
+        assertEquals("987654321", extractPinterestPinId("https://www.pinterest.com/pin/987654321/"))
+        assertTrue(isPinterestBoardUrl("https://www.pinterest.com/alice/decor-ideas/"))
+        assertFalse(isPinterestBoardUrl("https://www.pinterest.com/pin/987654321/"))
+        assertEquals(
+            "https://i.pinimg.com/originals/ab/cd/ef.jpg",
+            upgradePinterestImageUrl("https://i.pinimg.com/736x/ab/cd/ef.jpg")
+        )
+
+        val html = """
+            <script data-relay-response="true">{"data":{"id":"111","url":"https://related.example/a.m3u8"}}</script>
+            <script data-relay-response="true">{"data":{"id":"987654321","images":{"orig":{"url":"https://i.pinimg.com/originals/1/2/3.jpg"}}}}</script>
+        """.trimIndent()
+        val blocks = extractPinterestScriptJsonBlocks(html, "987654321")
+        assertEquals(1, blocks.size)
+        assertTrue(blocks[0].contains("987654321"))
+        assertFalse(blocks[0].contains("related.example"))
+    }
+
+    @Test
+    fun blocksWordpressThumbnailsAndImagesInVideoOnlyHtmlExtraction() {
+        val html = """
+            <meta property="og:image" content="https://viet69.be/wp-content/uploads/2026/01/thumb.jpg" />
+            <img src="https://viet69.be/wp-content/uploads/2026/01/poster.webp" />
+        """.trimIndent()
+        assertTrue(isImageOrThumbnailUrl("https://viet69.be/wp-content/uploads/2026/01/thumb.jpg"))
+        assertTrue(extractAllMediaUrlsFromHtml(html, allowImageOutput = false).isEmpty())
+    }
 }
