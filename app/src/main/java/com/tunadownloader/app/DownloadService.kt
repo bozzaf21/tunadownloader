@@ -384,6 +384,7 @@ class DownloadService : Service() {
                     append("Tải thất bại: không lấy được ảnh/video Pinterest.")
                     if (pinHint != null) append("\n$pinHint")
                     append("\nFallback -> Pinterest Image Extractor (Pin ${pinId ?: "board"})")
+                    if (!pinRes.trace.isNullOrBlank()) append("\n${pinRes.trace}")
                     append("\nResolved URL: $url")
                     if (primaryTail.isNotEmpty()) append("\n${primaryTail.joinToString("\n")}")
                 }

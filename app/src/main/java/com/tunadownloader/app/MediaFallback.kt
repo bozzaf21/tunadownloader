@@ -190,12 +190,12 @@ class MediaFallback(private val context: Context) {
     /**
      * Fetches clean Pin JSON directly from Pinterest's public PinResource/get endpoint.
      * Warms up csrftoken + session cookies from /pin/{id}/ first (bare requests return HTTP 403).
-     * Returns (data, htmlFallback) so callers can reuse the fetched HTML if needed.
+     * Returns Triple(httpCodeOrErr, data, htmlFallback) for PinTrace diagnostics and HTML reuse.
      */
-    private fun fetchPinterestPinJson(pinId: String): Pair<JSONObject?, String?> {
+    private fun fetchPinterestPinJson(pinId: String): Triple<String, JSONObject?, String?> {
         val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val pinUrl = "https://www.pinterest.com/pin/$pinId/"
-        var cookieHeader = CookieManager.getInstance().getCookie(pinUrl)
+        var cookieHeader = runCatching { CookieManager.getInstance().getCookie(pinUrl) }.getOrNull()
         var fetchedHtml: String? = null
 
         // Step 1: Warm up cookies (csrftoken, _pinterest_sess) via GET /pin/{id}/
@@ -205,9 +205,10 @@ class MediaFallback(private val context: Context) {
                 cookieHeader,
                 mapOf("User-Agent" to ua, "Accept-Language" to "en-US,en;q=0.9")
             )
+            val code = conn.responseCode
             val setCookies = conn.headerFields.entries
-                .firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
-                ?.value.orEmpty()
+                .filter { it.key != null && it.key.equals("Set-Cookie", ignoreCase = true) }
+                .flatMap { it.value.orEmpty() }
             val merged = linkedMapOf<String, String>()
             cookieHeader?.split(';')?.forEach { part ->
                 val idx = part.indexOf('=')
@@ -221,10 +222,13 @@ class MediaFallback(private val context: Context) {
             if (merged.isNotEmpty()) {
                 cookieHeader = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
             }
-            fetchedHtml = conn.inputStream.bufferedReader().use { it.readText() }
+            if (code in 200..299) {
+                fetchedHtml = conn.inputStream.bufferedReader().use { it.readText() }
+            }
         }
 
         val csrf = extractCookieValue(cookieHeader, "csrftoken")
+        var status = "0"
         val data = runCatching {
             val dataParam = """{"options":{"id":"$pinId","field_set_key":"unauth_react_main_pin"}}"""
             val apiUrl = "https://www.pinterest.com/resource/PinResource/get/" +
@@ -240,56 +244,115 @@ class MediaFallback(private val context: Context) {
                 put("Referer", pinUrl)
                 if (!csrf.isNullOrBlank()) put("X-CSRFToken", csrf)
             }
-            val body = fetchText(apiUrl, cookieHeader, apiHeaders)
-            JSONObject(body).optJSONObject("resource_response")?.optJSONObject("data")
+            val conn = openConnection(apiUrl, cookieHeader, apiHeaders)
+            val code = conn.responseCode
+            status = code.toString()
+            if (code in 200..299) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                JSONObject(body).optJSONObject("resource_response")?.optJSONObject("data")
+            } else {
+                null
+            }
+        }.onFailure {
+            status = "err:${it.javaClass.simpleName}"
         }.getOrNull()
-        return data to fetchedHtml
+        return Triple(status, data, fetchedHtml)
+    }
+
+    /** Public widget API fallback (no CSRF required). Returns (httpCodeOrErr, pinJson). */
+    private fun fetchPinterestPidgets(pinId: String): Pair<String, JSONObject?> {
+        var status = "0"
+        val pin = runCatching {
+            val apiUrl = "https://api.pinterest.com/v3/pidgets/pins/info/?pin_ids=$pinId"
+            val conn = openConnection(
+                apiUrl,
+                null,
+                mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            )
+            val code = conn.responseCode
+            status = code.toString()
+            if (code in 200..299) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                JSONObject(body).optJSONObject("data")?.optJSONArray("pins")?.optJSONObject(0)
+            } else {
+                null
+            }
+        }.onFailure {
+            status = "err:${it.javaClass.simpleName}"
+        }.getOrNull()
+        return status to pin
     }
 
     /**
      * Pinterest extractor: follows pin.it redirects, normalizes /sent/ URLs to /pin/{id}/,
-     * calls PinResource/get API FIRST (with warmed CSRF cookie), then falls back to scoped relay/PWS JSON blocks.
+     * tries PinResource/get (with CSRF warmup) -> Pidgets API -> scoped HTML script JSON -> i.pinimg.com og:image.
+     * Downloads /originals/ with .png/.webp/original-URL fallback and attaches full PinTrace.
      */
     suspend fun tryPinterest(pageUrl: String, downloadDir: File): FallbackResult {
         val rawResolved = resolveRedirectUrl(pageUrl)
         val (resolved, pinId) = normalizePinterestUrl(rawResolved)
         val isBoard = isPinterestBoardUrl(resolved)
 
-        // Fast-path: PinResource/get JSON API (skips yt-dlp entirely for photo/carousel/idea pins)
         var warmedHtml: String? = null
-        var parsed = if (pinId != null) {
-            val (apiData, html) = fetchPinterestPinJson(pinId)
+        var resourceTrace = "skip"
+        var pidgetsTrace = "skip"
+        var htmlTrace = "skip"
+        var parsed = PinterestMediaResult()
+
+        // 1. Fast-path: PinResource/get JSON API
+        if (pinId != null) {
+            val (code, apiData, html) = fetchPinterestPinJson(pinId)
             warmedHtml = html
             if (apiData != null) {
-                extractFromPinterestPinNode(apiData).let { res ->
+                parsed = extractFromPinterestPinNode(apiData).let { res ->
                     res.copy(source = res.source.replace("pinterest-", "pinterest-api-"))
                 }
-            } else {
-                PinterestMediaResult()
             }
-        } else {
-            PinterestMediaResult()
+            resourceTrace = "$code(${parsed.mediaUrls.size})"
         }
 
-        // Fallback: parse ONLY scoped <script> JSON blocks from the cleaned HTML page
+        // 2. Fallback: public Pidgets widget API
+        if (parsed.mediaUrls.isEmpty() && pinId != null) {
+            val (code, pidgetPin) = fetchPinterestPidgets(pinId)
+            if (pidgetPin != null) {
+                parsed = extractFromPinterestPinNode(pidgetPin).let { res ->
+                    res.copy(source = res.source.replace("pinterest-", "pinterest-pidgets-"))
+                }
+            }
+            pidgetsTrace = "$code(${parsed.mediaUrls.size})"
+        }
+
+        // 3. Fallback: scoped <script> JSON blocks (plus i.pinimg.com og:image last resort) from cleaned HTML
         if (parsed.mediaUrls.isEmpty()) {
             val html = warmedHtml ?: run {
-                val cookieHeader = CookieManager.getInstance().getCookie(resolved)
+                val cookieHeader = runCatching { CookieManager.getInstance().getCookie(resolved) }.getOrNull()
                 val headers = buildHeaders(resolved, originFromUrl(resolved), DEFAULT_USER_AGENT)
                 runCatching { fetchText(resolved, cookieHeader, headers) }.getOrNull()
             }
             if (!html.isNullOrBlank()) {
                 val blocks = extractPinterestScriptJsonBlocks(html, pinId)
                 parsed = extractPinterestMediaFromBlocks(blocks, pinId, isBoard)
+                if (parsed.mediaUrls.isEmpty() && !isBoard) {
+                    val ogImg = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["'](https://i\.pinimg\.com/[^"']+)["']""", RegexOption.IGNORE_CASE)
+                        .find(html)?.groupValues?.getOrNull(1)?.let { normalizeMediaUrl(it) }
+                    if (ogImg != null) {
+                        parsed = PinterestMediaResult(listOf(ogImg), isVideo = false, source = "pinterest-og")
+                    }
+                }
+                htmlTrace = "ok(${parsed.mediaUrls.size},blk=${blocks.size})"
+            } else {
+                htmlTrace = "empty"
             }
         }
 
         if (parsed.mediaUrls.isEmpty()) {
-            return FallbackResult(resolvedUrl = resolved, branch = "pinterest-api")
+            val trace = "PinTrace: resource=$resourceTrace | pidgets=$pidgetsTrace | html=$htmlTrace | dl=skip"
+            return FallbackResult(resolvedUrl = resolved, branch = "pinterest-api", trace = trace)
         }
 
         if (parsed.isVideo) {
             val stream = parsed.mediaUrls.first()
+            val trace = "PinTrace: resource=$resourceTrace | pidgets=$pidgetsTrace | html=$htmlTrace | video=1"
             return FallbackResult(
                 streamUrl = stream,
                 referer = resolved,
@@ -297,32 +360,57 @@ class MediaFallback(private val context: Context) {
                 userAgent = DEFAULT_USER_AGENT,
                 branch = parsed.source,
                 resolvedUrl = resolved,
-                allowImageOutput = false
+                allowImageOutput = false,
+                trace = trace
             )
         }
 
-        // Download images upgrading /\d+x/ -> /originals/ with automatic fallback to original URL on HTTP 404
+        // Download /originals/ with automatic .png / .webp / original-URL fallback on HTTP 404
+        val dlStatuses = java.util.concurrent.CopyOnWriteArrayList<String>()
         val files = coroutineScope {
             parsed.mediaUrls.distinct().map { originalUrl ->
                 async(Dispatchers.IO) {
-                    val upgraded = upgradePinterestImageUrl(originalUrl)
                     val dlHeaders = buildHeaders("https://www.pinterest.com/", "https://www.pinterest.com", DEFAULT_USER_AGENT)
-                    downloadFile(upgraded, null, downloadDir, dlHeaders, allowImageOutput = true)
-                        ?: if (upgraded != originalUrl) {
-                            downloadFile(originalUrl, null, downloadDir, dlHeaders, allowImageOutput = true)
-                        } else null
+                    val candidates = buildList {
+                        val upgraded = upgradePinterestImageUrl(originalUrl)
+                        add(upgraded)
+                        if (upgraded.contains("/originals/", true)) {
+                            val base = upgraded.substringBefore('?').substringBeforeLast('.')
+                            val q = if (upgraded.contains('?')) "?" + upgraded.substringAfter('?') else ""
+                            listOf(".png", ".webp", ".jpg").forEach { ext ->
+                                val alt = "$base$ext$q"
+                                if (alt != upgraded) add(alt)
+                            }
+                        }
+                        if (originalUrl != upgraded) add(originalUrl)
+                    }.distinct()
+
+                    var picked: File? = null
+                    for (cand in candidates) {
+                        val file = downloadFile(cand, null, downloadDir, dlHeaders, allowImageOutput = true)
+                        if (file != null) {
+                            picked = file
+                            dlStatuses.add("ok")
+                            break
+                        }
+                    }
+                    if (picked == null) dlStatuses.add("fail")
+                    picked
                 }
             }.awaitAll().filterNotNull()
         }
+        val dlTrace = dlStatuses.joinToString(",")
+        val trace = "PinTrace: resource=$resourceTrace | pidgets=$pidgetsTrace | html=$htmlTrace | dl=$dlTrace"
         return if (files.isNotEmpty()) {
             FallbackResult(
                 files = files,
                 branch = parsed.source,
                 resolvedUrl = resolved,
-                allowImageOutput = true
+                allowImageOutput = true,
+                trace = trace
             )
         } else {
-            FallbackResult(resolvedUrl = resolved, branch = parsed.source)
+            FallbackResult(resolvedUrl = resolved, branch = parsed.source, trace = trace)
         }
     }
 
@@ -393,6 +481,7 @@ class MediaFallback(private val context: Context) {
         val storyImages = linkedSetOf<String>()
         val storyVideos = linkedSetOf<String>()
         val pages = pin.optJSONObject("story_pin_data")?.optJSONArray("pages")
+            ?: pin.optJSONObject("storyPinData")?.optJSONArray("pages")
         if (pages != null && pages.length() > 0) {
             for (i in 0 until pages.length()) {
                 val page = pages.optJSONObject(i) ?: continue
@@ -447,18 +536,32 @@ class MediaFallback(private val context: Context) {
     private fun extractPinterestOrigImage(obj: JSONObject): String? {
         val candidates = listOf(
             obj.optJSONObject("images")?.optJSONObject("orig")?.optString("url"),
+            obj.optJSONObject("images")?.optJSONObject("originals")?.optString("url"),
             obj.optJSONObject("imageSpec_orig")?.optString("url"),
             obj.optJSONObject("image")?.optJSONObject("images")?.optJSONObject("originals")?.optString("url"),
+            obj.optJSONObject("image")?.optJSONObject("images")?.optJSONObject("orig")?.optString("url"),
+            obj.optJSONObject("images")?.optJSONObject("1200x")?.optString("url"),
             obj.optJSONObject("images")?.optJSONObject("736x")?.optString("url"),
             obj.optJSONObject("images")?.optJSONObject("564x")?.optString("url"),
             obj.optJSONObject("images")?.optJSONObject("474x")?.optString("url"),
+            obj.optJSONObject("images")?.optJSONObject("237x")?.optString("url"),
             obj.optString("image_url"),
             obj.optString("url")
         )
-        return candidates.firstNotNullOfOrNull { raw ->
+        candidates.firstNotNullOfOrNull { raw ->
             val norm = normalizeMediaUrl(raw) ?: return@firstNotNullOfOrNull null
             if (norm.contains("i.pinimg.com/", ignoreCase = true) && !isAdOrTrackerUrl(norm)) norm else null
+        }?.let { return it }
+
+        // Last resort: first valid i.pinimg.com URL under images object
+        val images = obj.optJSONObject("images") ?: return null
+        val keys = images.keys()
+        while (keys.hasNext()) {
+            val raw = images.optJSONObject(keys.next())?.optString("url")
+            val norm = normalizeMediaUrl(raw) ?: continue
+            if (norm.contains("i.pinimg.com/", ignoreCase = true) && !isAdOrTrackerUrl(norm)) return norm
         }
+        return null
     }
 
     private fun collectBoardPinImages(node: Any?, out: MutableSet<String>) {
