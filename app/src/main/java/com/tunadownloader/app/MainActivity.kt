@@ -587,13 +587,51 @@ class MainActivity : AppCompatActivity() {
                         const m = line.match(new RegExp(key + '=("([^"]+)"|([^,]+))'));
                         return m ? (m[2] || m[3]) : null;
                     };
+                    const smartFetch = async (url, label) => {
+                        try {
+                            const r = await fetch(url, { credentials: 'include' });
+                            if (!r.ok) throw new Error('HTTP ' + r.status + ' (' + label + ')');
+                            return { ok: true, mode: 'fetch', res: r };
+                        } catch (e1) {
+                            if (String(e1 && e1.message || '').startsWith('HTTP ')) throw e1;
+                            try {
+                                const r2 = await fetch(url, { credentials: 'omit' });
+                                if (!r2.ok) throw new Error('HTTP ' + r2.status + ' (' + label + ')');
+                                return { ok: true, mode: 'fetch', res: r2 };
+                            } catch (e2) {
+                                if (String(e2 && e2.message || '').startsWith('HTTP ')) throw e2;
+                                // Cross-origin CDN without CORS headers: fall back to native Android BoringSSL HTTP
+                                return { ok: true, mode: 'native', url, label };
+                            }
+                        }
+                    };
+                    const fetchTextSmart = async (url, label) => {
+                        const res = await smartFetch(url, label);
+                        if (res.mode === 'fetch') return await res.res.text();
+                        const txt = AndroidInteractive.nativeFetchText(res.url, currentRef);
+                        if (!txt || txt.startsWith('__ERR__:')) {
+                            throw new Error('Failed to fetch [' + label + '] ' + (txt ? txt.slice(8) : url));
+                        }
+                        return txt;
+                    };
+                    const fetchBytesSmart = async (url, label) => {
+                        const res = await smartFetch(url, label);
+                        if (res.mode === 'fetch') return await res.res.arrayBuffer();
+                        const b64 = AndroidInteractive.nativeFetchBase64(res.url, currentRef);
+                        if (!b64 || b64.startsWith('__ERR__:')) {
+                            throw new Error('Failed to fetch [' + label + '] ' + (b64 ? b64.slice(8) : url));
+                        }
+                        const bin = atob(b64);
+                        const out = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+                        return out.buffer;
+                    };
+                    const currentRef = location.href;
                     try {
                         let curUrl = startUrl;
                         let text = '';
                         for (let depth = 0; depth < 3; depth++) {
-                            const r = await fetch(curUrl, { credentials: 'include' });
-                            if (!r.ok) throw new Error('HTTP ' + r.status + ' khi lấy playlist');
-                            text = await r.text();
+                            text = await fetchTextSmart(curUrl, 'playlist ' + (depth + 1));
                             if (!text.includes('#EXT-X-STREAM-INF')) break;
                             const lines = text.split(/\r?\n/);
                             let bestBw = -1, bestUrl = null;
@@ -638,9 +676,7 @@ class MainActivity : AppCompatActivity() {
                                     const keyUri = parseAttr(line, 'URI');
                                     activeIvHex = parseAttr(line, 'IV');
                                     if (!keyUri) throw new Error('Thiếu URI khóa AES-128');
-                                    const kr = await fetch(toAbs(keyUri, curUrl), { credentials: 'include' });
-                                    if (!kr.ok) throw new Error('HTTP ' + kr.status + ' khi lấy khóa AES-128');
-                                    const kb = await kr.arrayBuffer();
+                                    const kb = await fetchBytesSmart(toAbs(keyUri, curUrl), 'key');
                                     activeKey = await crypto.subtle.importKey('raw', kb, 'AES-CBC', false, ['decrypt']);
                                 } else {
                                     throw new Error('Web dùng DRM không hỗ trợ: ' + method);
@@ -660,9 +696,7 @@ class MainActivity : AppCompatActivity() {
                         let done = 0;
 
                         if (initUrl) {
-                            const ir = await fetch(initUrl, { credentials: 'include' });
-                            if (!ir.ok) throw new Error('HTTP ' + ir.status + ' init segment');
-                            const ib = new Uint8Array(await ir.arrayBuffer());
+                            const ib = new Uint8Array(await fetchBytesSmart(initUrl, 'init'));
                             AndroidInteractive.onChunk(toB64(ib));
                             done++;
                             AndroidInteractive.onProgress(done, total);
@@ -670,9 +704,7 @@ class MainActivity : AppCompatActivity() {
 
                         for (const seg of segments) {
                             if (window.__tunaCancel) return;
-                            const sr = await fetch(seg.url, { credentials: 'include' });
-                            if (!sr.ok) throw new Error('HTTP ' + sr.status + ' ở đoạn ' + (done + 1));
-                            let buf = await sr.arrayBuffer();
+                            let buf = await fetchBytesSmart(seg.url, 'seg ' + (done + 1) + '/' + total);
                             if (seg.key) {
                                 const iv = seg.ivHex ? hexToBytes(seg.ivHex) : seqToIv(seg.seq);
                                 buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, seg.key, buf);
@@ -760,6 +792,34 @@ class MainActivity : AppCompatActivity() {
                     startWithCaptured(norm, currentPageUrl.get(), originFromUrl(currentPageUrl.get()), isHls)
                 }
             }
+
+            private fun nativeHttpGet(url: String, referer: String?): ByteArray {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("User-Agent", ua)
+                    val ref = referer ?: currentPageUrl.get()
+                    setRequestProperty("Referer", ref)
+                    originFromUrl(ref)?.let { setRequestProperty("Origin", it) }
+                    cm.getCookie(url)?.let { if (it.isNotBlank()) setRequestProperty("Cookie", it) }
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP $code (${Uri.parse(url).host})")
+                }
+                return conn.inputStream.use { it.readBytes() }
+            }
+
+            @JavascriptInterface
+            fun nativeFetchText(url: String, referer: String?): String =
+                runCatching { String(nativeHttpGet(url, referer), Charsets.UTF_8) }
+                    .getOrElse { "__ERR__:${it.message}" }
+
+            @JavascriptInterface
+            fun nativeFetchBase64(url: String, referer: String?): String =
+                runCatching { android.util.Base64.encodeToString(nativeHttpGet(url, referer), android.util.Base64.NO_WRAP) }
+                    .getOrElse { "__ERR__:${it.message}" }
 
             @JavascriptInterface
             fun onChunk(b64: String) {
