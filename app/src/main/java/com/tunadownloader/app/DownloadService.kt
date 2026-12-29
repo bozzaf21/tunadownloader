@@ -193,12 +193,8 @@ class DownloadService : Service() {
         }.getOrNull()
     }
 
-    /** Returns null when file is a valid video (> 50 KB), or a short diagnostic reason when invalid. */
-    private fun validateVideoFile(file: File): String? {
-        if (!file.exists()) return "file missing"
-        if (file.length() <= MIN_VIDEO_BYTES) return "too small (${file.length()}B)"
-        // Read 256 bytes so detectMediaExtension can verify MPEG-TS sync byte at offset 188
-        val hdr = ByteArray(256)
+    private fun readFileHeader(file: File, maxBytes: Int = 256): ByteArray {
+        val hdr = ByteArray(maxBytes)
         val read = runCatching {
             file.inputStream().use { s ->
                 var total = 0
@@ -210,12 +206,21 @@ class DownloadService : Service() {
                 total
             }
         }.getOrDefault(0)
-        val slice = if (read == hdr.size) hdr else hdr.copyOf(read)
+        return if (read == hdr.size) hdr else hdr.copyOf(read)
+    }
+
+    /** Returns null when file is a valid video/GIF (> 50 KB), or a short diagnostic reason when invalid. */
+    private fun validateVideoFile(file: File): String? {
+        if (!file.exists()) return "file missing"
+        if (file.length() <= MIN_VIDEO_BYTES) return "too small (${file.length()}B)"
+        // Read 256 bytes so detectMediaExtension can verify MPEG-TS sync byte at offset 188
+        val slice = readFileHeader(file)
         val ext = detectMediaExtension(slice, "")
         if (ext == null) {
             val magic = slice.take(12).joinToString("") { "%02X".format(it) }
             return "unknown header=$magic"
         }
+        if (ext == "gif") return null
         if (ext in IMAGE_EXTS) return "detected image=$ext"
         val retriever = MediaMetadataRetriever()
         return try {
@@ -666,14 +671,22 @@ class DownloadService : Service() {
             finish("Tải thất bại: tệp $badName ($badSize) không phải video hợp lệ hoặc quá nhỏ ($invalidReason).\n[$branch] $resolvedUrl")
             return
         }
+        val detectedExt = detectMediaExtension(readFileHeader(outFile, 16), "")
+        val finalFile = if (detectedExt == "gif" && !outFile.extension.equals("gif", ignoreCase = true)) {
+            val gifFile = File(outFile.parentFile, "${outFile.nameWithoutExtension}.gif")
+            if (outFile.renameTo(gifFile)) gifFile else outFile
+        } else {
+            outFile
+        }
         if (!isPrivate) scanDir(downloadDir)
         val note = when {
-            cleanTs != null && outFile != cleanTs -> "đã gỡ PNG giả + remux MP4 -> "
+            cleanTs != null && finalFile != cleanTs -> "đã gỡ PNG giả + remux MP4 -> "
             cleanTs != null -> "đã gỡ PNG giả (TS, remux lỗi: ${remuxError[0] ?: "?"}) -> "
+            detectedExt == "gif" -> "GIF -> "
             else -> ""
         }
         finish(
-            "Tải video xong! (${note}${outFile.name}, ${formatSize(outFile.length())}) tại $destLabel\n[$branch] $resolvedUrl",
+            "Tải xong! (${note}${finalFile.name}, ${formatSize(finalFile.length())}) tại $destLabel\n[$branch] $resolvedUrl",
             done = true
         )
     }

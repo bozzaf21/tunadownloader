@@ -570,6 +570,14 @@ fun detectMediaExtension(header: ByteArray, contentType: String): String? {
     if (header.size >= 4 && header[0] == 0x89.toByte() && header[1] == 0x50.toByte() && header[2] == 0x4E.toByte() && header[3] == 0x47.toByte()) {
         return "png"
     }
+    if (header.size >= 6 &&
+        header[0] == 'G'.code.toByte() && header[1] == 'I'.code.toByte() && header[2] == 'F'.code.toByte() &&
+        header[3] == '8'.code.toByte() &&
+        (header[4] == '7'.code.toByte() || header[4] == '9'.code.toByte()) &&
+        header[5] == 'a'.code.toByte()
+    ) {
+        return "gif"
+    }
     if (header.size >= 12 &&
         header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
         header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
@@ -608,6 +616,7 @@ fun detectMediaExtension(header: ByteArray, contentType: String): String? {
         contentType.contains("image/jpeg", ignoreCase = true) -> "jpg"
         contentType.contains("image/png", ignoreCase = true) -> "png"
         contentType.contains("image/webp", ignoreCase = true) -> "webp"
+        contentType.contains("image/gif", ignoreCase = true) -> "gif"
         else -> null
     }
 }

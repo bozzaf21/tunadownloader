@@ -81,6 +81,8 @@ class UrlExtractorTest {
         val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
         val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
         val webp = "RIFF\u0000\u0000\u0000\u0000WEBP".toByteArray(Charsets.ISO_8859_1)
+        val gif89 = "GIF89a\u0001\u0000\u0001\u0000".toByteArray(Charsets.ISO_8859_1)
+        val gif87 = "GIF87a\u0001\u0000\u0001\u0000".toByteArray(Charsets.ISO_8859_1)
         val mp4 = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
         val webm = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0x01, 0x00, 0x00, 0x00)
         val ts = ByteArray(189).apply {
@@ -93,6 +95,9 @@ class UrlExtractorTest {
         assertEquals("jpg", detectMediaExtension(jpeg, "application/octet-stream"))
         assertEquals("png", detectMediaExtension(png, "application/octet-stream"))
         assertEquals("webp", detectMediaExtension(webp, "application/octet-stream"))
+        assertEquals("gif", detectMediaExtension(gif89, "application/octet-stream"))
+        assertEquals("gif", detectMediaExtension(gif87, "application/octet-stream"))
+        assertEquals("gif", detectMediaExtension(byteArrayOf(0x01, 0x02), "image/gif"))
         assertEquals("mp4", detectMediaExtension(mp4, "application/octet-stream"))
         assertEquals("webm", detectMediaExtension(webm, "application/octet-stream"))
         assertEquals("ts", detectMediaExtension(ts, "application/octet-stream"))
