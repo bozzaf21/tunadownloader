@@ -26,8 +26,10 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import android.widget.Toast
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -125,6 +127,15 @@ class VideoPlayerActivity : AppCompatActivity() {
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     updateProgress()
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    Toast.makeText(
+                        this@VideoPlayerActivity,
+                        "Lỗi phát video: ${error.errorCodeName}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    setControlsVisible(true)
                 }
             })
             prepare()

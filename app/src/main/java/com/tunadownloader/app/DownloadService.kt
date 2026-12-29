@@ -298,9 +298,10 @@ class DownloadService : Service() {
                 addOption("--remux-video", "mp4")
                 addOption("--fixup", "force")
                 if (streamUrl.contains(".m3u8", ignoreCase = true)) {
-                    addOption("--no-hls-use-mpegts")
+                    addOption("--hls-use-mpegts")
                 }
-                addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
+                addOption("--postprocessor-args", "ffmpeg_i:-fflags +genpts+discardcorrupt")
+                addOption("--postprocessor-args", "ffmpeg_o:-avoid_negative_ts make_zero -movflags +faststart")
                 addOption("-N", "8")
                 applySessionHeaders(this, streamUrl, ref, orig, ua, tempCookie)
             }
@@ -523,9 +524,10 @@ class DownloadService : Service() {
                         addOption("--remux-video", "mp4")
                         addOption("--fixup", "force")
                         if (streamUrl.contains(".m3u8", ignoreCase = true)) {
-                            addOption("--no-hls-use-mpegts")
+                            addOption("--hls-use-mpegts")
                         }
-                        addOption("--postprocessor-args", "ffmpeg:-movflags +faststart")
+                        addOption("--postprocessor-args", "ffmpeg_i:-fflags +genpts+discardcorrupt")
+                        addOption("--postprocessor-args", "ffmpeg_o:-avoid_negative_ts make_zero -movflags +faststart")
                         addOption("-N", "8")
                         applySessionHeaders(this, streamUrl, referer, origin, userAgent, tempStreamCookieFile)
                     }
@@ -559,10 +561,14 @@ class DownloadService : Service() {
                     addOption("-o", "${downloadDir.absolutePath}/$outBase.%(ext)s")
                     addOption("-f", VIDEO_FORMAT_SPEC)
                     addOption("--merge-output-format", "mp4")
+                    addOption("--remux-video", "mp4")
                     addOption("--fixup", "force")
                     if (retryTarget.contains(".m3u8", ignoreCase = true)) {
-                        addOption("--no-hls-use-mpegts")
+                        // Keep MPEG-TS during download so segment discontinuities/corrupt bytes don't break moov
+                        addOption("--hls-use-mpegts")
                     }
+                    addOption("--postprocessor-args", "ffmpeg_i:-fflags +genpts+discardcorrupt")
+                    addOption("--postprocessor-args", "ffmpeg_o:-avoid_negative_ts make_zero -movflags +faststart")
                     addOption("--retries", "5")
                     addOption("--fragment-retries", "5")
                     addOption("-N", "8")
@@ -651,11 +657,17 @@ class DownloadService : Service() {
             it.name.startsWith(outBase) && !it.name.endsWith(".part")
         }
         val cleanTs = if (rawFile != null) stripFakePngToTs(rawFile) else null
+        val isRawTs = rawFile != null && cleanTs == null &&
+            detectMediaExtension(readFileHeader(rawFile), "") == "ts"
         val remuxError = arrayOfNulls<String>(1)
         val outFile = when {
             cleanTs != null -> {
                 report(100, "Đang đóng gói lại MP4 (faststart)...")
                 remuxTsToMp4(cleanTs, remuxError) ?: cleanTs
+            }
+            isRawTs && rawFile != null -> {
+                report(100, "Đang đóng gói lại MPEG-TS sang MP4...")
+                remuxTsToMp4(rawFile, remuxError) ?: rawFile
             }
             else -> rawFile
         }
@@ -768,9 +780,11 @@ class DownloadService : Service() {
         return try {
             val cmd = listOf(
                 ffmpegBin.absolutePath, "-y",
+                "-fflags", "+genpts+discardcorrupt",
                 "-i", tsFile.absolutePath,
                 "-c", "copy",
                 "-bsf:a", "aac_adtstoasc",
+                "-avoid_negative_ts", "make_zero",
                 "-movflags", "+faststart",
                 "-f", "mp4",
                 partMp4.absolutePath
