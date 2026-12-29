@@ -93,9 +93,19 @@ class MainActivity : AppCompatActivity() {
         requestLegacyStorageIfNeeded()
         requestNotificationPermissionIfNeeded()
 
+        val updateDownloadBtn = {
+            val busy = DownloadState.busy.value == true
+            val queued = DownloadState.queueSize.value ?: 0
+            btnDownload.text = when {
+                !busy -> "Tải xuống"
+                queued > 0 -> "Thêm vào hàng đợi (chờ $queued)"
+                else -> "Thêm vào hàng đợi"
+            }
+        }
         DownloadState.progress.observe(this) { progressBar.progress = it }
         DownloadState.status.observe(this) { if (it != null) tvStatus.text = it }
-        DownloadState.busy.observe(this) { btnDownload.isEnabled = it != true }
+        DownloadState.busy.observe(this) { updateDownloadBtn() }
+        DownloadState.queueSize.observe(this) { updateDownloadBtn() }
         DownloadState.interactiveSniff.observe(this) { req ->
             if (req != null) {
                 DownloadState.interactiveSniff.value = null
@@ -602,11 +612,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun startDownload(url: String, isPrivate: Boolean = cbPrivate.isChecked) {
         if (DownloadState.running.get()) {
-            tvStatus.text = "Đang có một tác vụ tải chạy nền, vui lòng đợi..."
-            return
+            Toast.makeText(this, "Đã thêm vào hàng đợi tải!", Toast.LENGTH_SHORT).show()
+        } else {
+            progressBar.progress = 0
+            tvStatus.text = if (isPrivate) "Đang tải vào Kho riêng (chạy nền)..." else "Đang phân tích và tải (chạy nền)..."
         }
-        progressBar.progress = 0
-        tvStatus.text = if (isPrivate) "Đang tải vào Kho riêng (chạy nền)..." else "Đang phân tích và tải (chạy nền)..."
         ContextCompat.startForegroundService(
             this,
             Intent(this, DownloadService::class.java)

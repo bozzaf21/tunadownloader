@@ -1550,8 +1550,14 @@ class MediaFallback(private val context: Context) {
             }
 
             conn.inputStream.use { input ->
-                val header = ByteArray(64)
-                val read = input.read(header)
+                // Read up to 256 bytes so detectMediaExtension can verify MPEG-TS sync byte at offset 188
+                val header = ByteArray(256)
+                var read = 0
+                while (read < header.size) {
+                    val n = input.read(header, read, header.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
                 if (read <= 0) return null
                 val slice = if (read == header.size) header else header.copyOf(read)
                 val ext = detectMediaExtension(slice, contentType) ?: return null

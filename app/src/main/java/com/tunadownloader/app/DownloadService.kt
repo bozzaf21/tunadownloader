@@ -35,10 +35,21 @@ data class InteractiveSniffRequest(
     val isPrivate: Boolean
 )
 
+data class DownloadTask(
+    val url: String,
+    val isPrivate: Boolean,
+    val streamUrl: String? = null,
+    val referer: String? = null,
+    val origin: String? = null,
+    val userAgent: String? = null,
+    val cookieHeader: String? = null
+)
+
 object DownloadState {
     val progress = MutableLiveData(0)
     val status = MutableLiveData<String?>(null)
     val busy = MutableLiveData(false)
+    val queueSize = MutableLiveData(0)
     val interactiveSniff = MutableLiveData<InteractiveSniffRequest?>(null)
     val running = AtomicBoolean(false)
 }
@@ -47,18 +58,46 @@ object DownloadState {
 class DownloadService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val queue = ArrayDeque<DownloadTask>()
+    private var lastStartId = 0
     private var lastNotifiedPct = -1
+    private var doneNotifSeq = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val url = intent?.getStringExtra(EXTRA_URL)
-        val isPrivate = intent?.getBooleanExtra(EXTRA_PRIVATE, false) ?: false
-        val directStreamUrl = intent?.getStringExtra(EXTRA_STREAM_URL)
-        if (url == null || !DownloadState.running.compareAndSet(false, true)) {
-            if (!DownloadState.running.get()) stopSelf(startId)
+        if (url == null) {
+            synchronized(queue) {
+                if (!DownloadState.running.get() && queue.isEmpty()) stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
+
+        val task = DownloadTask(
+            url = url,
+            isPrivate = intent.getBooleanExtra(EXTRA_PRIVATE, false),
+            streamUrl = intent.getStringExtra(EXTRA_STREAM_URL),
+            referer = intent.getStringExtra(EXTRA_REFERER),
+            origin = intent.getStringExtra(EXTRA_ORIGIN),
+            userAgent = intent.getStringExtra(EXTRA_USER_AGENT),
+            cookieHeader = intent.getStringExtra(EXTRA_COOKIE)
+        )
+
+        val shouldStart = synchronized(queue) {
+            lastStartId = startId
+            queue.addLast(task)
+            val alreadyRunning = DownloadState.running.get()
+            if (alreadyRunning) {
+                DownloadState.queueSize.postValue(queue.size)
+                false
+            } else {
+                DownloadState.running.set(true)
+                DownloadState.queueSize.postValue((queue.size - 1).coerceAtLeast(0))
+                true
+            }
+        }
+        if (!shouldStart) return START_NOT_STICKY
 
         createChannel()
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -70,30 +109,49 @@ class DownloadService : Service() {
         DownloadState.busy.postValue(true)
 
         scope.launch {
-            try {
-                if (!directStreamUrl.isNullOrBlank()) {
-                    runDirectSniffedStream(
-                        pageUrl = url,
-                        streamUrl = directStreamUrl,
-                        referer = intent.getStringExtra(EXTRA_REFERER),
-                        origin = intent.getStringExtra(EXTRA_ORIGIN),
-                        userAgent = intent.getStringExtra(EXTRA_USER_AGENT),
-                        cookieHeader = intent.getStringExtra(EXTRA_COOKIE),
-                        isPrivate = isPrivate
-                    )
-                } else {
-                    runDownload(url, isPrivate)
+            while (true) {
+                val next = synchronized(queue) {
+                    val item = queue.removeFirstOrNull()
+                    if (item == null) {
+                        DownloadState.running.set(false)
+                        DownloadState.queueSize.postValue(0)
+                    } else {
+                        DownloadState.queueSize.postValue(queue.size)
+                    }
+                    item
+                } ?: break
+
+                lastNotifiedPct = -1
+                try {
+                    if (!next.streamUrl.isNullOrBlank()) {
+                        runDirectSniffedStream(
+                            pageUrl = next.url,
+                            streamUrl = next.streamUrl,
+                            referer = next.referer,
+                            origin = next.origin,
+                            userAgent = next.userAgent,
+                            cookieHeader = next.cookieHeader,
+                            isPrivate = next.isPrivate
+                        )
+                    } else {
+                        runDownload(next.url, next.isPrivate)
+                    }
+                } catch (e: CancellationException) {
+                    synchronized(queue) {
+                        queue.clear()
+                        DownloadState.running.set(false)
+                        DownloadState.queueSize.postValue(0)
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    finish("Tải thất bại: ${e.message}")
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                finish("Tải thất bại: ${e.message}")
-            } finally {
-                DownloadState.running.set(false)
-                DownloadState.busy.postValue(false)
-                ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf(startId)
             }
+
+            DownloadState.busy.postValue(false)
+            ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            val stopId = synchronized(queue) { lastStartId }
+            if (!DownloadState.running.get()) stopSelf(stopId)
         }
         return START_NOT_STICKY
     }
@@ -135,20 +193,44 @@ class DownloadService : Service() {
         }.getOrNull()
     }
 
-    /** Validates video output has a real video track and size > 50 KB using MediaMetadataRetriever. */
-    private fun hasValidVideoTrack(file: File): Boolean {
-        if (!file.exists() || file.length() <= MIN_VIDEO_BYTES) return false
-        val hdr = ByteArray(64).also { buf -> runCatching { file.inputStream().use { s -> s.read(buf) } } }
-        val ext = detectMediaExtension(hdr, "")
-        if (ext == null || ext in IMAGE_EXTS) return false
+    /** Returns null when file is a valid video (> 50 KB), or a short diagnostic reason when invalid. */
+    private fun validateVideoFile(file: File): String? {
+        if (!file.exists()) return "file missing"
+        if (file.length() <= MIN_VIDEO_BYTES) return "too small (${file.length()}B)"
+        // Read 256 bytes so detectMediaExtension can verify MPEG-TS sync byte at offset 188
+        val hdr = ByteArray(256)
+        val read = runCatching {
+            file.inputStream().use { s ->
+                var total = 0
+                while (total < hdr.size) {
+                    val n = s.read(hdr, total, hdr.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                total
+            }
+        }.getOrDefault(0)
+        val slice = if (read == hdr.size) hdr else hdr.copyOf(read)
+        val ext = detectMediaExtension(slice, "")
+        if (ext == null) {
+            val magic = slice.take(12).joinToString("") { "%02X".format(it) }
+            return "unknown header=$magic"
+        }
+        if (ext in IMAGE_EXTS) return "detected image=$ext"
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)
             val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
-            hasVideo.equals("yes", ignoreCase = true)
-        } catch (_: Exception) {
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            when {
+                hasVideo.equals("yes", ignoreCase = true) || width > 0 -> null
+                hasVideo.equals("no", ignoreCase = true) -> "hasVideo=no ext=$ext"
+                ext in VIDEO_EXTS -> null
+                else -> "hasVideo=null ext=$ext"
+            }
+        } catch (e: Exception) {
             // Fall back to magic-byte validation if retriever cannot parse a valid container
-            ext in VIDEO_EXTS && file.length() > MIN_VIDEO_BYTES
+            if (ext in VIDEO_EXTS) null else "retriever=${e.javaClass.simpleName} ext=$ext"
         } finally {
             runCatching { retriever.release() }
         }
@@ -508,7 +590,7 @@ class DownloadService : Service() {
                     origin = origin,
                     userAgent = userAgent
                 )
-                if (directFile != null && hasValidVideoTrack(directFile)) {
+                if (directFile != null && validateVideoFile(directFile) == null) {
                     finishWithFiles("direct-http", url, listOf(directFile), destLabel, isPrivate)
                     return
                 } else {
@@ -576,11 +658,12 @@ class DownloadService : Service() {
             finish("Tải thất bại: không tạo được file video đầu ra.\n[$branch] $resolvedUrl")
             return
         }
-        if (!hasValidVideoTrack(outFile)) {
+        val invalidReason = validateVideoFile(outFile)
+        if (invalidReason != null) {
             val badSize = formatSize(outFile.length())
             val badName = outFile.name
             outFile.delete()
-            finish("Tải thất bại: tệp $badName ($badSize) không phải video hợp lệ hoặc quá nhỏ (có thể là ảnh thumbnail/trang lỗi).\n[$branch] $resolvedUrl")
+            finish("Tải thất bại: tệp $badName ($badSize) không phải video hợp lệ hoặc quá nhỏ ($invalidReason).\n[$branch] $resolvedUrl")
             return
         }
         if (!isPrivate) scanDir(downloadDir)
@@ -596,11 +679,13 @@ class DownloadService : Service() {
     }
 
     private fun report(pct: Int, text: String) {
+        val pending = synchronized(queue) { queue.size }
+        val suffix = if (pending > 0) " (chờ $pending)" else ""
         DownloadState.progress.postValue(pct)
-        DownloadState.status.postValue(text)
+        DownloadState.status.postValue(text + suffix)
         if (pct != lastNotifiedPct) {
             lastNotifiedPct = pct
-            notify(buildNotification(text, pct, false))
+            notify(buildNotification(text + suffix, pct, false))
         }
     }
 
@@ -615,7 +700,7 @@ class DownloadService : Service() {
             .setContentIntent(openAppIntent())
             .setAutoCancel(true)
             .build()
-        notify(n, NOTIF_DONE_ID)
+        notify(n, NOTIF_DONE_ID + (doneNotifSeq++ % 20))
     }
 
     /**
