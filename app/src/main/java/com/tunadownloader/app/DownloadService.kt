@@ -763,58 +763,8 @@ class DownloadService : Service() {
     }
 
     /** Remuxes a clean MPEG-TS file into a faststart MP4 via bundled ffmpeg, writing to .part first for atomicity. */
-    private fun remuxTsToMp4(tsFile: File, errOut: Array<String?>): File? {
-        val pkgDir = File(noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr")
-        val extractedBin = File(pkgDir, "bin/ffmpeg")
-        val nativeBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        val ffmpegBin = when {
-            extractedBin.exists() -> extractedBin
-            nativeBin.exists() -> nativeBin
-            else -> {
-                errOut[0] = "không thấy ffmpeg"
-                return null
-            }
-        }
-        val partMp4 = File(tsFile.parentFile, tsFile.nameWithoutExtension + ".mp4.part")
-        val mp4File = File(tsFile.parentFile, tsFile.nameWithoutExtension + ".mp4")
-        return try {
-            val cmd = listOf(
-                ffmpegBin.absolutePath, "-y",
-                "-fflags", "+genpts+discardcorrupt",
-                "-i", tsFile.absolutePath,
-                "-c", "copy",
-                "-bsf:a", "aac_adtstoasc",
-                "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart",
-                "-f", "mp4",
-                partMp4.absolutePath
-            )
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-            val packagesDir = File(noBackupFilesDir, "youtubedl-android/packages")
-            val ldPaths = listOf(
-                File(pkgDir, "lib"),
-                File(packagesDir, "python/usr/lib"),
-                File(packagesDir, "aria2c/usr/lib"),
-                File(applicationInfo.nativeLibraryDir)
-            ).filter { it.exists() }.joinToString(":") { it.absolutePath }
-            pb.environment()["LD_LIBRARY_PATH"] = ldPaths
-            val proc = pb.start()
-            val output = proc.inputStream.bufferedReader().readText()
-            val code = proc.waitFor()
-            if (code == 0 && partMp4.exists() && partMp4.length() > 0L && partMp4.renameTo(mp4File)) {
-                tsFile.delete()
-                mp4File
-            } else {
-                errOut[0] = "exit=$code ${output.takeLast(160).trim()}"
-                partMp4.delete()
-                null
-            }
-        } catch (e: Exception) {
-            errOut[0] = e.message
-            partMp4.delete()
-            null
-        }
-    }
+    private fun remuxTsToMp4(tsFile: File, errOut: Array<String?>): File? =
+        remuxMediaToMp4(this, tsFile, isFmp4 = false, errOut = errOut)
 
     private fun scanDir(dir: File) {
         dir.listFiles()?.filterNot { it.name.endsWith(".part") }?.forEach {
@@ -867,5 +817,62 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "downloads"
         private const val NOTIF_ID = 1001
         private const val NOTIF_DONE_ID = 1002
+
+        /** Shared ffmpeg stream-copy remuxer used by DownloadService and the in-WebView HLS downloader. */
+        fun remuxMediaToMp4(context: Context, inputFile: File, isFmp4: Boolean, errOut: Array<String?>): File? {
+            val pkgDir = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr")
+            val extractedBin = File(pkgDir, "bin/ffmpeg")
+            val nativeBin = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+            val ffmpegBin = when {
+                extractedBin.exists() -> extractedBin
+                nativeBin.exists() -> nativeBin
+                else -> {
+                    errOut[0] = "không thấy ffmpeg"
+                    return null
+                }
+            }
+            val partMp4 = File(inputFile.parentFile, inputFile.nameWithoutExtension + ".mp4.part")
+            val mp4File = File(inputFile.parentFile, inputFile.nameWithoutExtension + ".mp4")
+            return try {
+                val cmd = buildList {
+                    add(ffmpegBin.absolutePath)
+                    add("-y")
+                    add("-fflags"); add("+genpts+discardcorrupt")
+                    add("-i"); add(inputFile.absolutePath)
+                    add("-c"); add("copy")
+                    if (!isFmp4) {
+                        add("-bsf:a"); add("aac_adtstoasc")
+                    }
+                    add("-avoid_negative_ts"); add("make_zero")
+                    add("-movflags"); add("+faststart")
+                    add("-f"); add("mp4")
+                    add(partMp4.absolutePath)
+                }
+                val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+                val packagesDir = File(context.noBackupFilesDir, "youtubedl-android/packages")
+                val ldPaths = listOf(
+                    File(pkgDir, "lib"),
+                    File(packagesDir, "python/usr/lib"),
+                    File(packagesDir, "aria2c/usr/lib"),
+                    File(context.applicationInfo.nativeLibraryDir)
+                ).filter { it.exists() }.joinToString(":") { it.absolutePath }
+                pb.environment()["LD_LIBRARY_PATH"] = ldPaths
+                val proc = pb.start()
+                val output = proc.inputStream.bufferedReader().readText()
+                val code = proc.waitFor()
+                if (code == 0 && partMp4.exists() && partMp4.length() > 0L && partMp4.renameTo(mp4File)) {
+                    inputFile.delete()
+                    mp4File
+                } else {
+                    errOut[0] = "exit=$code ${output.takeLast(160).trim()}"
+                    partMp4.delete()
+                    null
+                }
+            } catch (e: Exception) {
+                errOut[0] = e.message
+                partMp4.delete()
+                null
+            }
+        }
     }
 }

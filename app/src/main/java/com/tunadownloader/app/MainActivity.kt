@@ -56,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etUrl: EditText
     private lateinit var cbPrivate: CheckBox
     private lateinit var btnDownload: Button
+    private lateinit var btnWebViewDownload: Button
     private lateinit var btnVault: Button
     private lateinit var btnIgLogin: Button
     private lateinit var btnCopyLog: Button
@@ -80,6 +81,7 @@ class MainActivity : AppCompatActivity() {
         etUrl = findViewById(R.id.etUrl)
         cbPrivate = findViewById(R.id.cbPrivate)
         btnDownload = findViewById(R.id.btnDownload)
+        btnWebViewDownload = findViewById(R.id.btnWebViewDownload)
         btnVault = findViewById(R.id.btnVault)
         btnIgLogin = findViewById(R.id.btnIgLogin)
         btnCopyLog = findViewById(R.id.btnCopyLog)
@@ -144,6 +146,19 @@ class MainActivity : AppCompatActivity() {
             val url = extractUrl(etUrl.text.toString())
             if (url != null) {
                 startDownload(url)
+            } else {
+                tvStatus.text = "Không tìm thấy đường link hợp lệ."
+            }
+        }
+
+        btnWebViewDownload.setOnClickListener {
+            if (!isInitialized) {
+                tvStatus.text = "Đang khởi tạo thư viện, vui lòng đợi..."
+                return@setOnClickListener
+            }
+            val url = extractUrl(etUrl.text.toString())
+            if (url != null) {
+                showInteractiveSniffDialog(InteractiveSniffRequest(url, cbPrivate.isChecked))
             } else {
                 tvStatus.text = "Không tìm thấy đường link hợp lệ."
             }
@@ -472,11 +487,49 @@ class MainActivity : AppCompatActivity() {
     private fun showInteractiveSniffDialog(req: InteractiveSniffRequest) {
         val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
         var captured = false
+        var downloading = false
         val currentPageUrl = java.util.concurrent.atomic.AtomicReference(req.pageUrl)
         val cm = CookieManager.getInstance()
+        val downloadDir = if (req.isPrivate) {
+            File(filesDir, "private_media")
+        } else {
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "SocialDownloader"
+            )
+        }
+        val destLabel = if (req.isPrivate) "Kho riêng" else "Downloads/SocialDownloader"
+        downloadDir.mkdirs()
 
+        val outBase = "wv_${System.currentTimeMillis()}"
+        var rawOutFile: File? = null
+        var rawOutStream: java.io.BufferedOutputStream? = null
+        val ioLock = Any()
+
+        val closeAndDeleteRaw = {
+            synchronized(ioLock) {
+                runCatching { rawOutStream?.close() }
+                rawOutStream = null
+                rawOutFile?.delete()
+                rawOutFile = null
+            }
+        }
+
+        val hint = TextView(this).apply {
+            text = "Bấm Play video — app sẽ tự tải từng đoạn HLS ngay trong WebView (vượt chặn trình duyệt)!"
+            setPadding(24, 16, 24, 12)
+        }
+        val dlProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = android.view.View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
         val webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            keepScreenOn = true
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
@@ -490,24 +543,182 @@ class MainActivity : AppCompatActivity() {
         cm.setAcceptThirdPartyCookies(webView, true)
 
         val ua = webView.settings.userAgentString ?: MediaFallback.DEFAULT_USER_AGENT
-        val startWithCaptured = { streamUrl: String, referer: String?, origin: String? ->
+
+        val launchInWebViewHls = { manifestUrl: String ->
+            val safeUrl = JSONObject.quote(manifestUrl)
+            synchronized(ioLock) {
+                val f = File(downloadDir, "$outBase.raw.part")
+                rawOutFile = f
+                rawOutStream = java.io.BufferedOutputStream(f.outputStream(), 256 * 1024)
+            }
+            downloading = true
+            dlProgress.visibility = android.view.View.VISIBLE
+            dlProgress.progress = 0
+            hint.text = "Đã bắt HLS! Đang phân tích playlist trong WebView..."
+            tvStatus.text = "Đang tải HLS trong WebView: $manifestUrl"
+            val jsDl = """
+                (async function(startUrl) {
+                    window.__tunaCancel = false;
+                    const toAbs = (line, base) => new URL(line, base).href;
+                    const toB64 = (bytes) => {
+                        let bin = '';
+                        const step = 0x8000;
+                        for (let i = 0; i < bytes.length; i += step) {
+                            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+                        }
+                        return btoa(bin);
+                    };
+                    const hexToBytes = (hex) => {
+                        const clean = hex.replace(/^0x/i, '').padStart(32, '0');
+                        const out = new Uint8Array(16);
+                        for (let i = 0; i < 16; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+                        return out;
+                    };
+                    const seqToIv = (seq) => {
+                        const out = new Uint8Array(16);
+                        let v = BigInt(seq);
+                        for (let i = 15; i >= 0; i--) {
+                            out[i] = Number(v & 0xffn);
+                            v >>= 8n;
+                        }
+                        return out;
+                    };
+                    const parseAttr = (line, key) => {
+                        const m = line.match(new RegExp(key + '=("([^"]+)"|([^,]+))'));
+                        return m ? (m[2] || m[3]) : null;
+                    };
+                    try {
+                        let curUrl = startUrl;
+                        let text = '';
+                        for (let depth = 0; depth < 3; depth++) {
+                            const r = await fetch(curUrl, { credentials: 'include' });
+                            if (!r.ok) throw new Error('HTTP ' + r.status + ' khi lấy playlist');
+                            text = await r.text();
+                            if (!text.includes('#EXT-X-STREAM-INF')) break;
+                            const lines = text.split(/\r?\n/);
+                            let bestBw = -1, bestUrl = null;
+                            for (let i = 0; i < lines.length; i++) {
+                                if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+                                    const bw = parseInt(parseAttr(lines[i], 'BANDWIDTH') || '0', 10);
+                                    for (let j = i + 1; j < lines.length; j++) {
+                                        const next = lines[j].trim();
+                                        if (next && !next.startsWith('#')) {
+                                            if (bw >= bestBw) { bestBw = bw; bestUrl = toAbs(next, curUrl); }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!bestUrl) throw new Error('Không tìm thấy stream trong master playlist');
+                            curUrl = bestUrl;
+                        }
+
+                        const lines = text.split(/\r?\n/);
+                        let mediaSeq = 0;
+                        let isFmp4 = false;
+                        let initUrl = null;
+                        let activeKey = null;
+                        let activeIvHex = null;
+                        const segments = [];
+
+                        for (let i = 0; i < lines.length; i++) {
+                            const line = lines[i].trim();
+                            if (!line) continue;
+                            if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                                mediaSeq = parseInt(line.split(':')[1], 10) || 0;
+                            } else if (line.startsWith('#EXT-X-MAP:')) {
+                                const uri = parseAttr(line, 'URI');
+                                if (uri) { initUrl = toAbs(uri, curUrl); isFmp4 = true; }
+                            } else if (line.startsWith('#EXT-X-KEY:')) {
+                                const method = (parseAttr(line, 'METHOD') || 'NONE').toUpperCase();
+                                if (method === 'NONE') {
+                                    activeKey = null;
+                                    activeIvHex = null;
+                                } else if (method === 'AES-128') {
+                                    const keyUri = parseAttr(line, 'URI');
+                                    activeIvHex = parseAttr(line, 'IV');
+                                    if (!keyUri) throw new Error('Thiếu URI khóa AES-128');
+                                    const kr = await fetch(toAbs(keyUri, curUrl), { credentials: 'include' });
+                                    if (!kr.ok) throw new Error('HTTP ' + kr.status + ' khi lấy khóa AES-128');
+                                    const kb = await kr.arrayBuffer();
+                                    activeKey = await crypto.subtle.importKey('raw', kb, 'AES-CBC', false, ['decrypt']);
+                                } else {
+                                    throw new Error('Web dùng DRM không hỗ trợ: ' + method);
+                                }
+                            } else if (!line.startsWith('#')) {
+                                segments.push({
+                                    url: toAbs(line, curUrl),
+                                    seq: mediaSeq + segments.length,
+                                    key: activeKey,
+                                    ivHex: activeIvHex
+                                });
+                            }
+                        }
+
+                        if (!segments.length) throw new Error('Playlist không có segment nào');
+                        const total = segments.length + (initUrl ? 1 : 0);
+                        let done = 0;
+
+                        if (initUrl) {
+                            const ir = await fetch(initUrl, { credentials: 'include' });
+                            if (!ir.ok) throw new Error('HTTP ' + ir.status + ' init segment');
+                            const ib = new Uint8Array(await ir.arrayBuffer());
+                            AndroidInteractive.onChunk(toB64(ib));
+                            done++;
+                            AndroidInteractive.onProgress(done, total);
+                        }
+
+                        for (const seg of segments) {
+                            if (window.__tunaCancel) return;
+                            const sr = await fetch(seg.url, { credentials: 'include' });
+                            if (!sr.ok) throw new Error('HTTP ' + sr.status + ' ở đoạn ' + (done + 1));
+                            let buf = await sr.arrayBuffer();
+                            if (seg.key) {
+                                const iv = seg.ivHex ? hexToBytes(seg.ivHex) : seqToIv(seg.seq);
+                                buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, seg.key, buf);
+                            }
+                            const bytes = new Uint8Array(buf);
+                            const chunkSize = 262144;
+                            for (let off = 0; off < bytes.length; off += chunkSize) {
+                                AndroidInteractive.onChunk(toB64(bytes.subarray(off, off + chunkSize)));
+                            }
+                            done++;
+                            if (done === total || done % 2 === 0) {
+                                AndroidInteractive.onProgress(done, total);
+                            }
+                        }
+                        if (!window.__tunaCancel) AndroidInteractive.onDone(isFmp4);
+                    } catch (e) {
+                        if (!window.__tunaCancel) AndroidInteractive.onError(String(e && e.message ? e.message : e));
+                    }
+                })($safeUrl);
+            """.trimIndent()
+            webView.evaluateJavascript(jsDl, null)
+        }
+
+        val startWithCaptured = { streamUrl: String, referer: String?, origin: String?, forceHls: Boolean ->
             runOnUiThread {
                 if (captured) return@runOnUiThread
                 captured = true
-                val cookie = cm.getCookie(streamUrl) ?: cm.getCookie(currentPageUrl.get())
-                dialog.dismiss()
-                tvStatus.text = "Đã bắt stream! Đang chuyển sang yt-dlp tải..."
-                ContextCompat.startForegroundService(
-                    this,
-                    Intent(this, DownloadService::class.java)
-                        .putExtra(DownloadService.EXTRA_URL, req.pageUrl)
-                        .putExtra(DownloadService.EXTRA_PRIVATE, req.isPrivate)
-                        .putExtra(DownloadService.EXTRA_STREAM_URL, streamUrl)
-                        .putExtra(DownloadService.EXTRA_REFERER, referer ?: currentPageUrl.get())
-                        .putExtra(DownloadService.EXTRA_ORIGIN, origin ?: originFromUrl(referer ?: currentPageUrl.get()))
-                        .putExtra(DownloadService.EXTRA_USER_AGENT, ua)
-                        .putExtra(DownloadService.EXTRA_COOKIE, cookie)
-                )
+                val isHls = forceHls || streamUrl.contains(".m3u8", ignoreCase = true)
+                if (isHls) {
+                    launchInWebViewHls(streamUrl)
+                } else {
+                    val cookie = cm.getCookie(streamUrl) ?: cm.getCookie(currentPageUrl.get())
+                    dialog.dismiss()
+                    tvStatus.text = "Đã bắt stream! Đang chuyển sang yt-dlp tải..."
+                    ContextCompat.startForegroundService(
+                        this,
+                        Intent(this, DownloadService::class.java)
+                            .putExtra(DownloadService.EXTRA_URL, req.pageUrl)
+                            .putExtra(DownloadService.EXTRA_PRIVATE, req.isPrivate)
+                            .putExtra(DownloadService.EXTRA_STREAM_URL, streamUrl)
+                            .putExtra(DownloadService.EXTRA_REFERER, referer ?: currentPageUrl.get())
+                            .putExtra(DownloadService.EXTRA_ORIGIN, origin ?: originFromUrl(referer ?: currentPageUrl.get()))
+                            .putExtra(DownloadService.EXTRA_USER_AGENT, ua)
+                            .putExtra(DownloadService.EXTRA_COOKIE, cookie)
+                    )
+                }
             }
         }
 
@@ -521,7 +732,7 @@ class MainActivity : AppCompatActivity() {
                     this.addEventListener('load', function() {
                         try {
                             if (typeof this.responseText === 'string' && this.responseText.trim().indexOf('#EXTM3U') === 0) {
-                                AndroidInteractive.onStream(this.responseURL || this._u);
+                                AndroidInteractive.onStream(this.responseURL || this._u, true);
                             }
                         } catch (e) {}
                     });
@@ -532,7 +743,7 @@ class MainActivity : AppCompatActivity() {
                     return origFetch.apply(this, arguments).then(function(res) {
                         try {
                             res.clone().text().then(function(t) {
-                                if (t && t.trim().indexOf('#EXTM3U') === 0) AndroidInteractive.onStream(res.url);
+                                if (t && t.trim().indexOf('#EXTM3U') === 0) AndroidInteractive.onStream(res.url, true);
                             }).catch(function() {});
                         } catch (e) {}
                         return res;
@@ -543,10 +754,104 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(object {
             @JavascriptInterface
-            fun onStream(url: String?) {
+            fun onStream(url: String?, isHls: Boolean) {
                 val norm = normalizeMediaUrl(url) ?: return
                 if (!isAdOrTrackerUrl(norm) && !isImageOrThumbnailUrl(norm)) {
-                    startWithCaptured(norm, currentPageUrl.get(), originFromUrl(currentPageUrl.get()))
+                    startWithCaptured(norm, currentPageUrl.get(), originFromUrl(currentPageUrl.get()), isHls)
+                }
+            }
+
+            @JavascriptInterface
+            fun onChunk(b64: String) {
+                val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull() ?: return
+                synchronized(ioLock) {
+                    runCatching { rawOutStream?.write(bytes) }
+                }
+            }
+
+            @JavascriptInterface
+            fun onProgress(done: Int, total: Int) {
+                val pct = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                runOnUiThread {
+                    dlProgress.progress = pct
+                    hint.text = "Đang tải trong WebView: $pct% ($done/$total đoạn)"
+                    progressBar.progress = pct
+                }
+            }
+
+            @JavascriptInterface
+            fun onError(msg: String) {
+                downloading = false
+                closeAndDeleteRaw()
+                runOnUiThread {
+                    dlProgress.visibility = android.view.View.GONE
+                    hint.text = "Lỗi tải trong WebView: $msg"
+                    tvStatus.text = "Tải trong WebView thất bại: $msg"
+                    Toast.makeText(this@MainActivity, "Lỗi tải WebView: $msg", Toast.LENGTH_LONG).show()
+                }
+            }
+
+            @JavascriptInterface
+            fun onDone(isFmp4: Boolean) {
+                val rawFile = synchronized(ioLock) {
+                    runCatching { rawOutStream?.flush() }
+                    runCatching { rawOutStream?.close() }
+                    rawOutStream = null
+                    rawOutFile
+                } ?: return
+                runOnUiThread { hint.text = "Đã tải đủ! Đang đóng gói MP4 (faststart)..." }
+                lifecycleScope.launch(Dispatchers.IO) {
+                    try {
+                        val workFile = if (!isFmp4) {
+                            val head = ByteArray(16)
+                            val n = runCatching { rawFile.inputStream().use { it.read(head) } }.getOrDefault(0)
+                            val isFakeImg = (n >= 4 && head[0] == 0x89.toByte() && head[1] == 0x50.toByte() &&
+                                head[2] == 0x4E.toByte() && head[3] == 0x47.toByte()) ||
+                                (n >= 3 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte())
+                            if (isFakeImg) {
+                                val tsPart = File(downloadDir, "$outBase.ts.part")
+                                val tsClean = File(downloadDir, "$outBase.ts")
+                                rawFile.inputStream().buffered(256 * 1024).use { input ->
+                                    tsPart.outputStream().buffered(256 * 1024).use { output ->
+                                        stripFakeHeadersFromTsStream(input, output)
+                                    }
+                                }
+                                if (tsPart.length() > 0L && tsPart.renameTo(tsClean)) {
+                                    rawFile.delete()
+                                    tsClean
+                                } else {
+                                    tsPart.delete()
+                                    rawFile
+                                }
+                            } else {
+                                val tsFile = File(downloadDir, "$outBase.ts")
+                                if (rawFile.renameTo(tsFile)) tsFile else rawFile
+                            }
+                        } else {
+                            val fmp4File = File(downloadDir, "$outBase.fmp4")
+                            if (rawFile.renameTo(fmp4File)) fmp4File else rawFile
+                        }
+                        val errOut = arrayOfNulls<String>(1)
+                        val outFile = DownloadService.remuxMediaToMp4(applicationContext, workFile, isFmp4, errOut) ?: workFile
+                        if (!req.isPrivate) {
+                            MediaScannerConnection.scanFile(applicationContext, arrayOf(outFile.absolutePath), null, null)
+                        }
+                        val sizeMb = "%.1fMB".format(outFile.length() / (1024.0 * 1024.0))
+                        downloading = false
+                        withContext(Dispatchers.Main) {
+                            progressBar.progress = 100
+                            tvStatus.text = "Tải xong qua WebView! (${outFile.name}, $sizeMb) tại $destLabel\n[webview-fetch] ${req.pageUrl}"
+                            Toast.makeText(this@MainActivity, "Đã tải xong (${outFile.name})!", Toast.LENGTH_LONG).show()
+                            dialog.dismiss()
+                        }
+                    } catch (e: Exception) {
+                        downloading = false
+                        closeAndDeleteRaw()
+                        withContext(Dispatchers.Main) {
+                            tvStatus.text = "Đóng gói file WebView lỗi: ${e.message}"
+                            hint.text = "Lỗi đóng gói: ${e.message}"
+                        }
+                    }
                 }
             }
         }, "AndroidInteractive")
@@ -582,30 +887,33 @@ class MainActivity : AppCompatActivity() {
                         reqUrl.contains("/master", true)
                     if (isVideoStreamUrl(reqUrl, accept) || looksHls) {
                         val ref = headers["Referer"] ?: headers["Origin"] ?: currentPageUrl.get()
-                        startWithCaptured(reqUrl, ref, headers["Origin"] ?: originFromUrl(ref))
+                        startWithCaptured(reqUrl, ref, headers["Origin"] ?: originFromUrl(ref), looksHls || reqUrl.contains(".m3u8", true))
                     }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
         }
 
-        val hint = TextView(this).apply {
-            text = "Vượt Cloudflare hoặc bấm Play video — app sẽ tự bắt link và tải!"
-            setPadding(24, 16, 24, 16)
-        }
         val closeBtn = Button(this).apply {
-            text = "Đóng"
+            text = "Đóng / Hủy"
             setOnClickListener { dialog.dismiss() }
         }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             addView(hint)
+            addView(dlProgress)
             addView(webView)
             addView(closeBtn)
         }
         dialog.setContentView(container)
-        dialog.setOnDismissListener { webView.destroy() }
+        dialog.setOnDismissListener {
+            if (downloading) {
+                runCatching { webView.evaluateJavascript("window.__tunaCancel = true;", null) }
+                closeAndDeleteRaw()
+            }
+            webView.destroy()
+        }
         dialog.show()
         webView.loadUrl(req.pageUrl)
     }
